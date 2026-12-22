@@ -17,6 +17,6 @@ pkgbase = tmux-overview
 	source = git+https://github.com/tmux/tmux.git#tag=3.8a
 	source = tmux-3.8a-overview.patch
 	sha256sums = SKIP
-	sha256sums = 82c49c79cdd34a898a20eac6245651b9720ba60e5f51b15bfe8302c3963427d7
+	sha256sums = 4a005193c5aeb51fd297b7389a6e216c11311fb986a05401de80f51158278e2a
 
 pkgname = tmux-overview
