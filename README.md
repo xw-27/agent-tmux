@@ -49,7 +49,15 @@ sh autogen.sh && ./configure && make -j4
 
 ## 使用
 
-写入 `~/.tmux.conf`：
+**冷启动（推荐）**：任意裸终端直接执行，无需已有会话或客户端——
+
+```bash
+tmux overview
+```
+
+无会话时大屏显示空态并持续轮询，新会话出现后自动上墙；按 `n` 新建会话，按 `Enter` 退出大屏并 attach 到选中终端。
+
+也可以在 tmux 内打开覆盖层，写入 `~/.tmux.conf`：
 
 ```tmux
 bind-key   g   overview    # Prefix + g
@@ -59,12 +67,9 @@ bind-key -n M-g overview   # Alt + g
 启动并进入 tmux 会话后，按 `Ctrl-b g` / `Alt+g` 打开大屏。也可以在已连接客户端的 tmux 会话里直接执行：
 
 ```bash
-tmux overview
 tmux overview -c client-name
 tmux overview -t %3
 ```
-
-`overview` 是给已连接的客户端开覆盖层，需要有运行中的 tmux Server 和已 attach 的客户端。
 
 ### 操作
 
@@ -72,9 +77,10 @@ tmux overview -t %3
 | --- | --- |
 | 方向键 / `h j k l` / `Home` `End` / `Tab` / 鼠标 | 移动焦点 |
 | `PgUp` `PgDn` / `[` `]` | 翻页 |
+| `n` | 独立模式（冷启动）下新建会话 `ov-N` |
 | `1`–`9` | 跳到当前页第 N 个终端 |
 | `Space` | 无损窥视选中终端；再按缩回网格 |
-| `Enter` | 跳到选中终端（`Session → Window → Pane`） |
+| `Enter` | 跳到选中终端（覆盖层：`Session → Window → Pane`；独立模式：attach 过去） |
 | 窥视中 `←` `→` / `h` `l` | 横向滚动 |
 | 窥视中 `[` `]` | 切换上 / 下一个终端 |
 | `q` / `Esc` / `Prefix` + `@overview-key` / `M-g` | 关闭大屏 |
@@ -95,6 +101,7 @@ set -g @overview-show-clock      on     # 顶栏时钟
 
 ### 功能
 
+- 冷启动：裸终端 `tmux overview` 直接进大屏，无会话空态轮询、`n` 新建会话、`Enter` attach；
 - Zero-Box 无边框卡片墙：表面分层 + 左脊柱（选中 `▌` / 活跃 `▏`），活跃绿点带 1.5s 余晖衰减与"刚完成"琥珀提醒；
 - 顶栏精简统计（`N 终端 · ● N 活跃`）与时钟，多页时显示页码；
 - 卡片实时显示终端底部最新行，保留原始 ANSI 颜色；

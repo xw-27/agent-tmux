@@ -1789,10 +1789,10 @@ index 0000000..a7f765e
 +}
 diff --git a/overview-tui.c b/overview-tui.c
 new file mode 100644
-index 0000000..e8da1b9
+index 0000000..8239d06
 --- /dev/null
 +++ b/overview-tui.c
-@@ -0,0 +1,2851 @@
+@@ -0,0 +1,2941 @@
 +/* overview-tui.c - native tmux overview overlay TUI (runs in a popup). */
 +
 +#include <sys/types.h>
@@ -1828,6 +1828,7 @@ index 0000000..e8da1b9
 +#define OV_MSG_JUMP_FAILED "跳转失败 · 目标终端可能已关闭"
 +#define OV_MSG_NO_PANES "当前没有可观测的终端"
 +#define OV_MSG_NO_PANES_HINT "按 q 或 Esc 返回"
++#define OV_MSG_NO_PANES_SA "按 n 新建会话 · q 或 Esc 退出"
 +#define OV_MSG_WAIT_OUTPUT "等待输出…"
 +#define OV_MSG_TOO_SMALL "窗口过小，无法显示总览"
 +
@@ -1884,6 +1885,7 @@ index 0000000..e8da1b9
 +	int	min_card_w;
 +	int	min_card_h;
 +	int	show_clock;
++	int	standalone;	/* launched from a bare terminal (no popup) */
 +} OvConfig;
 +
 +typedef struct {
@@ -1959,6 +1961,8 @@ index 0000000..e8da1b9
 +	int		 mode;
 +	char		 peek_id[OV_ID_LEN];
 +	int		 peek_scroll;
++
++	char		 attach_id[OV_ID_LEN];	/* session to attach after exit */
 +
 +	OvEntry		*entries;
 +	int		 nentries;
@@ -3418,6 +3422,13 @@ index 0000000..e8da1b9
 +{
 +	int	ok;
 +
++	if (app->cfg.standalone) {
++		/* Cold start: no client to switch; attach after exiting. */
++		strlcpy(app->attach_id, pane->session_id,
++		    sizeof app->attach_id);
++		app->running = 0;
++		return;
++	}
 +	ok = ov_jump_pane(app, pane);
 +	if (ok) {
 +		app->running = 0;
@@ -3533,6 +3544,49 @@ index 0000000..e8da1b9
 +	}
 +}
 +
++/* Standalone mode: create the next free ov-N session via the CLI. */
++static void
++ov_create_session(OvApp *app, double now)
++{
++	OvCmdResult	res;
++	char		name[32], msg[OV_TEXT_LEN];
++	char		*argv[6];
++	int		i, ok = 0;
++
++	for (i = 1; i < 100; i++) {
++		snprintf(name, sizeof name, "ov-%d", i);
++		argv[0] = app->self_path;
++		argv[1] = "has-session";
++		argv[2] = "-t";
++		argv[3] = name;
++		argv[4] = NULL;
++		if (ov_run_argv(app, argv, 1000, &res) != 0)
++			return;
++		ok = (res.status != 0);	/* has-session fails when absent */
++		free(res.out);
++		if (ok)
++			break;
++	}
++	if (!ok)
++		return;
++
++	argv[0] = app->self_path;
++	argv[1] = "new-session";
++	argv[2] = "-d";
++	argv[3] = "-s";
++	argv[4] = name;
++	argv[5] = NULL;
++	if (ov_run_argv(app, argv, 3000, &res) != 0 || res.status != 0) {
++		ov_toast(app, "创建会话失败", C_TOAST_WARN, now);
++		free(res.out);
++		return;
++	}
++	free(res.out);
++	snprintf(msg, sizeof msg, "已创建会话 %s", name);
++	ov_toast(app, msg, 0, now);
++	app->last_poll = -1e300;	/* refresh immediately */
++}
++
 +static void
 +ov_on_char(OvApp *app, uint32_t cp, double now)
 +{
@@ -3553,6 +3607,10 @@ index 0000000..e8da1b9
 +			ov_scroll_peek(app, -8);
 +		else if (cp == 'l')
 +			ov_scroll_peek(app, 8);
++		return;
++	}
++	if (cp == 'n' && app->cfg.standalone) {
++		ov_create_session(app, now);
 +		return;
 +	}
 +	if (cp == 'h')
@@ -3776,10 +3834,12 @@ index 0000000..e8da1b9
 +
 +/* Empty state: two centered lines, no border. */
 +static void
-+ov_draw_empty(OvCanvas *canvas, int y0, int y1)
++ov_draw_empty(OvCanvas *canvas, int y0, int y1, int standalone)
 +{
 +	int	mid = y0 + ov_max_int(0, (y1 - y0 - 1) / 2);
 +	int	x;
++	const char *hint = standalone ? OV_MSG_NO_PANES_SA :
++	    OV_MSG_NO_PANES_HINT;
 +
 +	if (mid + 1 >= canvas->rows)
 +		mid = canvas->rows - 2;
@@ -3789,9 +3849,8 @@ index 0000000..e8da1b9
 +	    (canvas->cols - ov_text_width(OV_MSG_NO_PANES)) / 2);
 +	ov_canvas_text(canvas, x, mid, OV_MSG_NO_PANES, C_FG_SECONDARY,
 +	    C_BG, 0, -1);
-+	x = ov_max_int(0,
-+	    (canvas->cols - ov_text_width(OV_MSG_NO_PANES_HINT)) / 2);
-+	ov_canvas_text(canvas, x, mid + 1, OV_MSG_NO_PANES_HINT,
++	x = ov_max_int(0, (canvas->cols - ov_text_width(hint)) / 2);
++	ov_canvas_text(canvas, x, mid + 1, hint,
 +	    C_FG_MUTED, C_BG, 0, -1);
 +}
 +
@@ -3993,7 +4052,8 @@ index 0000000..e8da1b9
 +	OvEntry		*e;
 +
 +	if (app->npanes == 0) {
-+		ov_draw_empty(canvas, 1, ov_max_int(1, app->rows - 2));
++		ov_draw_empty(canvas, 1, ov_max_int(1, app->rows - 2),
++		    app->cfg.standalone);
 +		return;
 +	}
 +	idx = ov_selected_index(app);
@@ -4116,7 +4176,16 @@ index 0000000..e8da1b9
 +			    C_BG, 0, kx - 2);
 +		}
 +	} else {
-+		if (app->cols >= 100) {
++		if (app->cfg.standalone) {
++			const char	*keys[] = { "↑↓←→", "Space",
++						    "Enter", "n", "q" };
++			const char	*labels[] = { "移动", "窥视",
++						      "进入", "新建",
++						      "退出" };
++
++			ov_draw_keys(canvas, y, 1, limit, keys, labels, 5,
++			    app->cols >= 100 ? 3 : 2);
++		} else if (app->cols >= 100) {
 +			const char	*keys[] = { "↑↓←→", "Space",
 +						    "Enter", "1-9",
 +						    "PgUp/Dn", "q" };
@@ -4511,6 +4580,17 @@ index 0000000..e8da1b9
 +	cfg.toggle_cp = ov_toggle_codepoint(cfg.toggle_key);
 +	cfg.alt_cp = ov_alt_codepoint(cfg.alt_key);
 +
++	/*
++	 * Popup launches always pass --client; a bare "tmux overview" has
++	 * no client and runs as a standalone full-screen dashboard.
++	 */
++	cfg.standalone = (cfg.client[0] == '\0');
++	if (cfg.standalone &&
++	    (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))) {
++		fprintf(stderr, "overview: 需要终端（stdin/stdout 必须是 tty）\n");
++		return (1);
++	}
++
 +	ov_self_path(argv[0], self, sizeof self);
 +	if (cfg.client[0] != '\0' && !cfg.has_origin) {
 +		char origin[OV_ID_LEN];
@@ -4642,6 +4722,16 @@ index 0000000..e8da1b9
 +	ov_keyvec_free(&keys);
 +	ov_renderer_free(&renderer);
 +	ov_buf_free(&out);
++
++	/* Standalone Enter: hand the terminal over to attach-session. */
++	if (app.attach_id[0] != '\0') {
++		char	*attach[] = { self, "attach-session", "-t",
++				      app.attach_id, NULL };
++
++		execv(self, attach);
++		fprintf(stderr, "overview: 无法启动 attach-session\n");
++		return (1);
++	}
 +	return (0);
 +}
 diff --git a/overview.h b/overview.h
@@ -4835,14 +4925,15 @@ index 0000000..afb6b4a
 +
 +#endif /* TMUX_OVERVIEW_H */
 diff --git a/tmux.c b/tmux.c
-index ab7c513..cfe9c2f 100644
+index ab7c513..ddfbcf0 100644
 --- a/tmux.c
 +++ b/tmux.c
-@@ -400,6 +400,9 @@ main(int argc, char **argv)
+@@ -400,6 +400,10 @@ main(int argc, char **argv)
  	const struct options_table_entry	*oe;
  	u_int					 i;
  
-+	if (argc > 1 && strcmp(argv[1], "--overview-tui") == 0)
++	if (argc > 1 && (strcmp(argv[1], "--overview-tui") == 0 ||
++	    strcmp(argv[1], "overview") == 0))
 +		return (overview_tui_main(argc, argv));
 +
  	if (setlocale(LC_CTYPE, "en_US.UTF-8") == NULL &&
