@@ -239,13 +239,13 @@ class TmuxTerminal:
 
 
 def selected_rank(text: str):
-    m = re.search(r"╔═\s+(\d+)", text)
+    m = re.search(r"▌\s*(\d+)\s", highlight_line(text))
     return int(m.group(1)) if m else None
 
 
 def highlight_line(text: str) -> str:
     for line in text.splitlines():
-        if "╔" in line:
+        if "▌" in line:
             return line
     return ""
 

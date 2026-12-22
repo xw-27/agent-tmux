@@ -43,7 +43,8 @@ exec unshare -rmpf bash -c '
   set -euo pipefail
   DIR="$1"; PY="$2"; shift 2
   mkdir -p /dev/pts
-  mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts
+  mount -t devpts -o newinstance,ptmxmode=0666,mode=0620 devpts /dev/pts 2>/dev/null || true
+  mount -t proc proc /proc 2>/dev/null || true
   ln -sf /dev/pts/ptmx /dev/ptmx
   cd "$DIR"
   export PYTHONPATH="$DIR/tests${PYTHONPATH:+:$PYTHONPATH}"

@@ -7,6 +7,7 @@ from ptyharness import (
     DEFAULT_PREFIX,
     TmuxTerminal,
     TmuxTestServer,
+    card_labels,
     fill_cmd,
     highlight_line,
     pyte,
@@ -198,7 +199,7 @@ class PeekTests(IntegrationBase):
         term.wait_text("窥视 1/")
         self.assertEqual(s.pane_sizes(), sizes_before)
         text1 = term.text()
-        self.assertIn("╔═ 窥视", text1)
+        self.assertIn("窥视 1/", text1)
         ticks1 = [int(x) for x in re.findall(r"tick-(\d+)", text1)]
         self.assertTrue(ticks1)
         term.pump(0.8)
@@ -209,13 +210,13 @@ class PeekTests(IntegrationBase):
 
         # Space returns to grid without changing pane geometry.
         term.send_keys(b" ")
-        term.wait_until(lambda t: "监控总览" in t and "╔═ 窥视" not in t, 3.0, "back to grid")
-        self.assertIn("╔═ 1", term.text())
+        term.wait_until(lambda t: "监控总览" in t and "▌ 窥视" not in t, 3.0, "back to grid")
+        self.assertEqual(selected_rank(term.text()), 1)
         self.assertEqual(s.pane_sizes(), sizes_before)
 
         # Enter from peek jumps into the peeked terminal.
         term.send_keys(b" ")
-        term.wait_text("╔═ 窥视")
+        term.wait_text("窥视 1/")
         term.send_keys(b"\r")
         term.wait_no_text("监控总览")
         self.assertEqual(s.pane_sizes(), sizes_before)
@@ -265,7 +266,7 @@ class JumpMemoryZoomTests(IntegrationBase):
         text = term.text()
         self.assertIn("ops:1.0", text)
         self.assertIn("ops:1.1", text)
-        self.assertIn("ZOOM", text)
+        self.assertIn("[Z]", text)
 
         # Jump straight into the hidden (non-active) pane of the zoomed window.
         term.send_keys(b"\x1b[F")  # END -> last card
@@ -326,15 +327,15 @@ class DestructionTests(IntegrationBase):
         self.wait_highlight(term, "ops:0.2")
         peek_victim = self.pid_of("ops", 0, 2)
         term.send_keys(b" ")
-        term.wait_text("╔═ 窥视")
+        term.wait_text("窥视 4/")
         s.tmux("kill-pane", "-t", peek_victim)
         term.wait_text("窥视中的终端已关闭")
-        term.wait_until(lambda t: "╔═ 窥视" not in t and "监控总览" in t, 3.0, "peek closed on death")
+        term.wait_until(lambda t: "▌ 窥视" not in t and "监控总览" in t, 3.0, "peek closed on death")
         term.wait_text("已返回总览")
         term.wait_text("3 终端")
         text = term.text()
         self.assertTrue(highlight_line(text), text)
-        self.assertEqual(len(re.findall(r"╔═|╭─", text)), 3)
+        self.assertEqual(len(card_labels(text)), 3)
 
 
 class PaginationTests(IntegrationBase):
@@ -348,27 +349,27 @@ class PaginationTests(IntegrationBase):
         term.wait_text("pane0-80")
         term.pump(0.4)
         term.open_overview()
-        term.wait_text("第 1/2 页")
+        term.wait_text("1/3 页")
         self.assertEqual(selected_rank(term.text()), 1)
 
         term.send_keys(b"\x1b[6~")  # PgDn
-        term.wait_text("第 2/2 页")
-        term.wait_until(lambda t: "team:9.0" in highlight_line(t), 3.0, "page 2 first card selected")
+        term.wait_text("2/3 页")
+        term.wait_until(lambda t: "team:4.0" in highlight_line(t), 3.0, "page 2 first card selected")
         self.assertEqual(selected_rank(term.text()), 1)
 
-        # Number key on this page jumps directly into the 2nd card (window 10).
+        # Number key on this page jumps directly into the 2nd card (window 5).
         term.send_keys(b"2")
         term.wait_no_text("监控总览")
         term.pump(0.4)
         client = s.client_for_session("team")
         state = self.client_state(client)
-        self.assertEqual(state.split("\x1f")[1], "10", state)
-        self.assertIn("pane10-80", term.text())
+        self.assertEqual(state.split("\x1f")[1], "5", state)
+        self.assertIn("pane5-80", term.text())
 
         # Re-open: remembered focus brings back page 2 and the same card.
         term.open_overview()
-        term.wait_text("第 2/2 页")
-        self.wait_highlight(term, "team:10.0")
+        term.wait_text("2/3 页")
+        self.wait_highlight(term, "team:5.0")
         self.assertEqual(selected_rank(term.text()), 2)
         term.send_keys(b"\x1b")
         term.wait_no_text("监控总览")
@@ -388,12 +389,12 @@ class MouseTests(IntegrationBase):
         term.open_overview()
         self.wait_highlight(term, "main:0.0")
 
-        # Single click on the bottom-left card selects it (2x2 grid at 120x36).
+        # Single click on the bottom-left card selects it (3x2 grid at 120x36).
         term.send(b"\x1b[<0;10;22M")
         time.sleep(0.04)
         term.send(b"\x1b[<0;10;22m")
-        self.wait_highlight(term, "main:1.0", 2.0)
-        self.assertEqual(selected_rank(term.text()), 3)
+        self.wait_highlight(term, "main:1.1", 2.0)
+        self.assertEqual(selected_rank(term.text()), 4)
 
         # A quick second double-click on the same card jumps into that pane.
         term.send(b"\x1b[<0;10;22M")
@@ -402,8 +403,8 @@ class MouseTests(IntegrationBase):
         term.wait_no_text("监控总览", 3.0)
         term.pump(0.4)
         client = s.client_for_session("main")
-        self.assertEqual(self.client_state(client).split("\x1f")[1:], ["1", "%2"])
-        self.assertIn("pane-c-80", term.text())
+        self.assertEqual(self.client_state(client).split("\x1f")[1:], ["1", "%3"])
+        self.assertIn("pane-d-80", term.text())
 
 
 class MultiClientTests(IntegrationBase):
