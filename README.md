@@ -16,7 +16,7 @@
 git clone https://github.com/xw-27/agent-tmux.git
 cd agent-tmux
 
-paru -B packaging/aur               # 用 paru 本地构建并安装
+paru -Bi packaging/aur              # 用 paru 本地构建并安装（-i 表示安装）
 # 或
 (cd packaging/aur && makepkg -si)  # 用 makepkg + pacman 本地构建安装
 ```
