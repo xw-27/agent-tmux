@@ -8,6 +8,23 @@
 
 ## 安装
 
+### 本地 AUR 包构建（Arch Linux）
+
+无需 AUR 账号或在线仓库，直接使用仓库里的 [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD) 本地安装：
+
+```bash
+git clone https://github.com/xw-27/agent-tmux.git
+cd agent-tmux
+
+paru -B packaging/aur               # 用 paru 本地构建并安装
+# 或
+(cd packaging/aur && makepkg -si)  # 用 makepkg + pacman 本地构建安装
+```
+
+需要 `base-devel`、`git`。安装后命令为 `/usr/bin/agent-tmux`，附 man 页和 license，不会覆盖 `/usr/bin/tmux`。
+
+### 源码编译安装（任意 Linux）
+
 依赖 tmux 3.8a 的常规构建环境：`gcc`、`make`、`autoconf`、`automake`、`pkg-config`、`bison`、`libevent`、`ncurses`。
 
 ```bash
