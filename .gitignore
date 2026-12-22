@@ -6,9 +6,3 @@ build/
 dist/
 .build/
 .workbuddy/
-
-# AUR / makepkg work directories
-packaging/aur/src/
-packaging/aur/pkg/
-packaging/aur/tmux/
-*.pkg.tar.*

@@ -1,29 +1,12 @@
 # agent-tmux
 
-基于 **tmux 3.8a** 的原生源码补丁（[`patches/tmux-3.8a-overview.patch`](patches/tmux-3.8a-overview.patch)）：只新增一个 `overview` 命令和全屏监控大屏覆盖层，其余全部是原生 tmux。
+基于 **tmux 3.8a** 的原生源码补丁（[`patches/tmux-3.8a-overview.patch`](patches/tmux-3.8a-overview.patch)）：新增一个 `overview` 命令和全屏监控大屏覆盖层，其余全部是原生 tmux，构建产物就是 `tmux`，与原版完全兼容（同样的命令、默认 Socket、`~/.tmux.conf`）。
 
 - 只读采样各终端输出，不改 PTY 尺寸、不触发 `SIGWINCH`、不占用默认快捷键；
 - 大屏是客户端视图栈上的临时覆盖层，关闭后不残留进程或 Server 状态；
-- 以 `agent-tmux` 为名安装时使用独立 Socket（`/tmp/tmux-$UID/agent-tmux`）和独立配置（`~/.agent-tmux.conf`），可与系统 `tmux` 共存。
+- `tmux -V` 显示 `tmux 3.8a-overview`，用于区分自构建版本。
 
 ## 安装
-
-### 本地 AUR 包构建（Arch Linux）
-
-无需 AUR 账号或在线仓库，直接使用仓库里的 [`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD) 本地安装：
-
-```bash
-git clone https://github.com/xw-27/agent-tmux.git
-cd agent-tmux
-
-paru -Bi packaging/aur              # 用 paru 本地构建并安装（-i 表示安装）
-# 或
-(cd packaging/aur && makepkg -si)  # 用 makepkg + pacman 本地构建安装
-```
-
-需要 `base-devel`、`git`。安装后命令为 `/usr/bin/agent-tmux`，附 man 页和 license，不会覆盖 `/usr/bin/tmux`。
-
-### 源码编译安装（任意 Linux）
 
 依赖 tmux 3.8a 的常规构建环境：`gcc`、`make`、`autoconf`、`automake`、`pkg-config`、`bison`、`libevent`、`ncurses`。
 
@@ -31,10 +14,12 @@ paru -Bi packaging/aur              # 用 paru 本地构建并安装（-i 表示
 git clone https://github.com/xw-27/agent-tmux.git
 cd agent-tmux
 ./scripts/build-tmux.sh
-sudo install -Dm755 .build/tmux-3.8a/tmux /usr/local/bin/agent-tmux
+sudo install -Dm755 .build/tmux-3.8a/tmux /usr/local/bin/tmux
 ```
 
-不装到系统也可以直接用 `.build/tmux-3.8a/tmux`，此时它仍叫 `tmux`、使用默认配置。
+`/usr/local/bin` 在 PATH 中优先于 `/usr/bin`，因此 `tmux` 会使用自构建版本。如果之前已有 tmux Server 在运行，先执行 `tmux kill-server`，再重新启动才会使用新二进制。
+
+不装到系统也可以直接用 `.build/tmux-3.8a/tmux`。
 
 手工应用补丁：
 
@@ -46,30 +31,22 @@ sh autogen.sh && ./configure && make -j4
 
 ## 使用
 
-先启动并进入一个 `agent-tmux` 会话（它使用独立 Socket，不会连到系统 `tmux` 的 Server）：
-
-```bash
-agent-tmux        # 新建或恢复 agent-tmux 会话
-```
-
-`overview` 是给**已连接的客户端**开覆盖层，必须在有客户端 attach 的前提下执行；没有 Server 时会报 `error connecting to /tmp/tmux-1000/agent-tmux`，没有客户端时也会报找不到客户端，属于正常提示。
-
-安装为 `agent-tmux` 后，写入 `~/.agent-tmux.conf`：
+写入 `~/.tmux.conf`：
 
 ```tmux
 bind-key   g   overview    # Prefix + g
 bind-key -n M-g overview   # Alt + g
 ```
 
-命令行直接打开（立即返回，不阻塞）：
+启动并进入 tmux 会话后，按 `Ctrl-b g` / `Alt+g` 打开大屏。也可以在已连接客户端的 tmux 会话里直接执行：
 
 ```bash
-agent-tmux overview
-agent-tmux overview -c client-name
-agent-tmux overview -t %3
+tmux overview
+tmux overview -c client-name
+tmux overview -t %3
 ```
 
-如果二进制的名字是 `tmux`，配置文件为 `~/.tmux.conf`，命令也相应换成 `tmux`。
+`overview` 是给已连接的客户端开覆盖层，需要有运行中的 tmux Server 和已 attach 的客户端。
 
 ### 操作
 
@@ -126,7 +103,7 @@ pip install pyte
 scripts/build-tmux.sh
 tests/run_integration.sh
 # 或指定二进制
-TMUX_BIN=/usr/local/bin/agent-tmux tests/run_integration.sh
+TMUX_BIN=/usr/local/bin/tmux tests/run_integration.sh
 ```
 
 集成测试用真实 PTY 端到端覆盖 9 个场景：开关零侵入、CLI 非阻塞拉起、活跃检测与无损窥视、跨会话跳转 / 焦点记忆 / Zoom 穿透、终端销毁重排与提示、分页与数字键、鼠标、多客户端隔离、`@overview-*` 配置。缺少 `/dev/ptmx` 的容器会自动在私有 devpts 命名空间中运行。

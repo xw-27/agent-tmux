@@ -248,6 +248,18 @@ index 64fc0bb..00cf8b0 100644
  	&cmd_paste_buffer_entry,
  	&cmd_pipe_pane_entry,
  	&cmd_previous_layout_entry,
+diff --git a/configure.ac b/configure.ac
+index 0dfa1a6..19a8280 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1,6 +1,6 @@
+ # configure.ac
+ 
+-AC_INIT([tmux], 3.8a)
++AC_INIT([tmux], 3.8a-overview)
+ AC_PREREQ([2.60])
+ 
+ AC_CONFIG_AUX_DIR(etc)
 diff --git a/overview-ansi.c b/overview-ansi.c
 new file mode 100644
 index 0000000..7606be9
@@ -4778,42 +4790,10 @@ index 0000000..afb6b4a
 +
 +#endif /* TMUX_OVERVIEW_H */
 diff --git a/tmux.c b/tmux.c
-index ab7c513..f0364de 100644
+index ab7c513..cfe9c2f 100644
 --- a/tmux.c
 +++ b/tmux.c
-@@ -123,6 +123,22 @@ areshell(const char *shell)
- 	return (0);
- }
- 
-+
-+/*
-+ * The agent-tmux package installs the binary under a different name so it can
-+ * coexist with stock tmux.  Detect that name to keep a separate default
-+ * socket and read an extra agent-tmux.conf without changing tmux behaviour.
-+ */
-+static int
-+is_agent_tmux(void)
-+{
-+	const char	*progname = getprogname();
-+
-+	if (*progname == '-')
-+		progname++;
-+	return (strcmp(progname, "agent-tmux") == 0);
-+}
-+
- static char *
- expand_path(const char *path, const char *home)
- {
-@@ -211,7 +227,7 @@ make_label(const char *label, char **cause)
- 
- 	*cause = NULL;
- 	if (label == NULL)
--		label = "default";
-+		label = is_agent_tmux() ? "agent-tmux" : "default";
- 	uid = getuid();
- 
- 	expand_paths(TMUX_SOCK, &paths, &n, 0);
-@@ -400,6 +416,9 @@ main(int argc, char **argv)
+@@ -400,6 +400,9 @@ main(int argc, char **argv)
  	const struct options_table_entry	*oe;
  	u_int					 i;
  
@@ -4823,63 +4803,6 @@ index ab7c513..f0364de 100644
  	if (setlocale(LC_CTYPE, "en_US.UTF-8") == NULL &&
  	    setlocale(LC_CTYPE, "C.UTF-8") == NULL) {
  		if (setlocale(LC_CTYPE, "") == NULL)
-@@ -421,6 +440,31 @@ main(int argc, char **argv)
- 	if ((cwd = find_cwd()) != NULL)
- 		environ_set(global_environ, "PWD", 0, "%s", cwd);
- 	expand_paths(TMUX_CONF, &cfg_files, &cfg_nfiles, 1);
-+	if (is_agent_tmux()) {
-+		char	**extra;
-+		u_int	  nextra, j, k;
-+		int	  dup;
-+
-+		expand_paths("~/.agent-tmux.conf:"
-+		    "$XDG_CONFIG_HOME/agent-tmux/agent-tmux.conf",
-+		    &extra, &nextra, 1);
-+		for (j = 0; j < nextra; j++) {
-+			dup = 0;
-+			for (k = 0; k < cfg_nfiles; k++) {
-+				if (strcmp(cfg_files[k], extra[j]) == 0) {
-+					dup = 1;
-+					break;
-+				}
-+			}
-+			if (!dup) {
-+				cfg_files = xreallocarray(cfg_files,
-+				    cfg_nfiles + 1, sizeof *cfg_files);
-+				cfg_files[cfg_nfiles++] = extra[j];
-+			} else
-+				free(extra[j]);
-+		}
-+		free(extra);
-+	}
- 
- 	while ((opt = getopt(argc, argv, "2c:CDdf:hlL:NqS:T:uUvV")) != -1) {
- 		switch (opt) {
-@@ -561,8 +605,22 @@ main(int argc, char **argv)
- 	if (path == NULL && label == NULL) {
- 		s = getenv("TMUX");
- 		if (s != NULL && *s != '\0' && *s != ',') {
--			path = xstrdup(s);
--			path[strcspn(path, ",")] = '\0';
-+			char		*tpath;
-+			const char	*base;
-+
-+			tpath = xstrdup(s);
-+			tpath[strcspn(tpath, ",")] = '\0';
-+			base = strrchr(tpath, '/');
-+			base = (base != NULL) ? base + 1 : tpath;
-+			/*
-+			 * Do not attach to a stock tmux server's default
-+			 * socket; agent-tmux keeps its own default server so
-+			 * the overview command is always available.
-+			 */
-+			if (is_agent_tmux() && strcmp(base, "default") == 0)
-+				free(tpath);
-+			else
-+				path = tpath;
- 		}
- 	}
- 	if (path == NULL) {
 diff --git a/tmux.h b/tmux.h
 index b577e48..da9abb5 100644
 --- a/tmux.h
