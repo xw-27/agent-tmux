@@ -46,6 +46,14 @@ sh autogen.sh && ./configure && make -j4
 
 ## 使用
 
+先启动并进入一个 `agent-tmux` 会话（它使用独立 Socket，不会连到系统 `tmux` 的 Server）：
+
+```bash
+agent-tmux        # 新建或恢复 agent-tmux 会话
+```
+
+`overview` 是给**已连接的客户端**开覆盖层，必须在有客户端 attach 的前提下执行；没有 Server 时会报 `error connecting to /tmp/tmux-1000/agent-tmux`，没有客户端时也会报找不到客户端，属于正常提示。
+
 安装为 `agent-tmux` 后，写入 `~/.agent-tmux.conf`：
 
 ```tmux
