@@ -1,0 +1,70 @@
+# Maintainer: xw-27 <271433498+xw-27@users.noreply.github.com>
+#
+# Standalone terminal multiplexer with the agent-tmux overview patch: a native
+# `overview` command (an overlay on the client's view stack) that shows a live,
+# read-only wall of every pane without touching pane geometry or native
+# behaviour.
+#
+# This package installs /usr/bin/agent-tmux and does not conflict with tmux:
+#   * own binary name and own default socket (/tmp/tmux-$UID/agent-tmux)
+#   * also reads ~/.agent-tmux.conf and
+#     $XDG_CONFIG_HOME/agent-tmux/agent-tmux.conf
+#
+# The patch adds no default key bindings. Bind it yourself in your agent-tmux
+# config, e.g.:
+#   bind-key   g   overview
+#   bind-key -n M-g overview
+# and optionally tune @overview-key, @overview-alt-key, @overview-refresh-ms, ...
+
+pkgname=agent-tmux
+pkgver=3.8_a
+pkgrel=1
+pkgdesc='Terminal multiplexer with the native overview dashboard overlay'
+url='https://github.com/xw-27/agent-tmux'
+arch=('x86_64' 'aarch64')
+license=('BSD')
+depends=('libevent' 'libevent_core-2.1.so'
+         'libutempter'
+         'ncurses' 'libncursesw.so'
+         'systemd-libs' 'libsystemd.so')
+makedepends=('git' 'systemd')
+source=("git+https://github.com/tmux/tmux.git#tag=${pkgver/_/}"
+        "tmux-3.8a-overview.patch")
+sha256sums=('SKIP'
+            '3b30a5169c5bae4dd67503f34a1fb4e04ffcb6c8f1a3cba13ad659323e828e21')
+
+prepare() {
+  cd tmux
+
+  git reset -q --hard
+  git clean -qfdx
+  git apply --verbose "$srcdir/tmux-3.8a-overview.patch"
+  sh autogen.sh
+}
+
+build() {
+  cd tmux
+
+  ./configure \
+    --prefix=/usr \
+    --enable-sixel \
+    --enable-systemd \
+    --enable-utempter
+  make
+}
+
+package() {
+  cd tmux
+
+  make install DESTDIR="$pkgdir"
+
+  # Coexist with stock tmux: never ship /usr/bin/tmux or tmux.1.
+  mv "$pkgdir/usr/bin/tmux" "$pkgdir/usr/bin/agent-tmux"
+  mv "$pkgdir/usr/share/man/man1/tmux.1" "$pkgdir/usr/share/man/man1/agent-tmux.1"
+  sed -i \
+    -e 's/^\.Dt TMUX 1$/.Dt AGENT-TMUX 1/' \
+    -e 's/^\.Nm tmux$/.Nm agent-tmux/' \
+    "$pkgdir/usr/share/man/man1/agent-tmux.1"
+
+  install -D -m0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

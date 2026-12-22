@@ -1,0 +1,23 @@
+pkgbase = agent-tmux
+	pkgdesc = Terminal multiplexer with the native overview dashboard overlay
+	pkgver = 3.8_a
+	pkgrel = 1
+	url = https://github.com/xw-27/agent-tmux
+	arch = x86_64
+	arch = aarch64
+	license = BSD
+	makedepends = git
+	makedepends = systemd
+	depends = libevent
+	depends = libevent_core-2.1.so
+	depends = libutempter
+	depends = ncurses
+	depends = libncursesw.so
+	depends = systemd-libs
+	depends = libsystemd.so
+	source = git+https://github.com/tmux/tmux.git#tag=3.8a
+	source = tmux-3.8a-overview.patch
+	sha256sums = SKIP
+	sha256sums = 3b30a5169c5bae4dd67503f34a1fb4e04ffcb6c8f1a3cba13ad659323e828e21
+
+pkgname = agent-tmux

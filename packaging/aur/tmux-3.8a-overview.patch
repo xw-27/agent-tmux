@@ -1,0 +1,4896 @@
+diff --git a/Makefile.am b/Makefile.am
+index 60770fd..317c387 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -121,6 +121,7 @@ dist_tmux_SOURCES = \
+ 	cmd-move-window.c \
+ 	cmd-new-session.c \
+ 	cmd-new-window.c \
++	cmd-overview.c \
+ 	cmd-parse.y \
+ 	cmd-paste-buffer.c \
+ 	cmd-pipe-pane.c \
+@@ -187,6 +188,9 @@ dist_tmux_SOURCES = \
+ 	names.c \
+ 	options-table.c \
+ 	options.c \
++	overview-ansi.c \
++	overview-keys.c \
++	overview-tui.c \
+ 	paste.c \
+ 	popup.c \
+ 	proc.c \
+diff --git a/cmd-overview.c b/cmd-overview.c
+new file mode 100644
+index 0000000..b1502fb
+--- /dev/null
++++ b/cmd-overview.c
+@@ -0,0 +1,202 @@
++/* cmd-overview.c - native tmux overview overlay command. */
++
++#include <sys/types.h>
++#include <sys/stat.h>
++
++#include <limits.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "tmux.h"
++
++#ifdef __APPLE__
++#include <mach-o/dyld.h>
++#endif
++
++static enum cmd_retval	cmd_overview_exec(struct cmd *, struct cmdq_item *);
++
++const struct cmd_entry cmd_overview_entry = {
++	.name = "overview",
++	.alias = NULL,
++
++	.args = { "c:t:", 0, 0, NULL },
++	.usage = "[-c target-client] [-t target-pane]",
++
++	.target = { 't', CMD_FIND_PANE, CMD_FIND_CANFAIL },
++
++	.flags = CMD_CLIENT_CFLAG|CMD_CLIENT_CANFAIL,
++	.exec = cmd_overview_exec
++};
++
++static char *
++cmd_overview_option(struct options *oo, const char *name, const char *def)
++{
++	struct options_entry	*o;
++	char			*value;
++
++	/* User options live in the session/window option trees. */
++	o = options_get(oo, name);
++	if (o == NULL)
++		return (xstrdup(def));
++	value = options_to_string(o, NULL, 0);
++	if (value == NULL || *value == '\0') {
++		free(value);
++		return (xstrdup(def));
++	}
++	return (value);
++}
++
++static int
++cmd_overview_disabled(const char *value)
++{
++	return (value == NULL || *value == '\0' ||
++	    strcasecmp(value, "off") == 0 ||
++	    strcasecmp(value, "none") == 0 ||
++	    strcasecmp(value, "disabled") == 0);
++}
++
++static int
++cmd_overview_self_path(char *buf, size_t len)
++{
++	ssize_t	n;
++
++	n = readlink("/proc/self/exe", buf, len - 1);
++	if (n > 0) {
++		buf[n] = '\0';
++		return (0);
++	}
++#ifdef __APPLE__
++	{
++		uint32_t size = len;
++
++		if (_NSGetExecutablePath(buf, &size) == 0)
++			return (0);
++	}
++#endif
++	return (-1);
++}
++
++static enum cmd_retval
++cmd_overview_exec(struct cmd *self, struct cmdq_item *item)
++{
++	struct args		*args = cmd_get_args(self);
++	struct cmd_find_state	*target = cmdq_get_target(item);
++	struct client		*tc = cmdq_get_target_client(item);
++	struct session		*s;
++	struct window_pane	*wp = NULL;
++	struct window		*w;
++	int			 argc = 0, flag, popup_flags = POPUP_CLOSEEXIT;
++	int			 wait = 1;
++	char			**argv = NULL;
++	char			 exe[PATH_MAX], origin[32], *value;
++	const char		*cwd, *prefix;
++	key_code		 prefix_key;
++	size_t			 n;
++
++	if (tc == NULL || tc->session == NULL) {
++		cmdq_error(item, "no attached client");
++		return (CMD_RETURN_ERROR);
++	}
++	if (tc->flags & CLIENT_CONTROL)
++		return (CMD_RETURN_NORMAL);
++	if (tc->overlay_draw != NULL)
++		return (CMD_RETURN_NORMAL);
++	if (cmd_overview_self_path(exe, sizeof exe) != 0) {
++		cmdq_error(item, "cannot locate tmux executable");
++		return (CMD_RETURN_ERROR);
++	}
++	s = tc->session;
++
++	if (args_has(args, 't') && target->wp != NULL)
++		wp = target->wp;
++	else if (s->curw != NULL && s->curw->window != NULL) {
++		w = s->curw->window;
++		wp = w->active;
++	}
++	if (wp != NULL)
++		xsnprintf(origin, sizeof origin, "%%%u", wp->id);
++	else
++		origin[0] = '\0';
++
++	prefix_key = options_get_number(s->options, "prefix");
++	prefix = key_string_lookup_key(prefix_key, 0);
++	if (prefix == NULL || *prefix == '\0')
++		prefix = "C-b";
++
++	cmd_append_argv(&argc, &argv, exe);
++	cmd_append_argv(&argc, &argv, "--overview-tui");
++	cmd_append_argv(&argc, &argv, "--client");
++	cmd_append_argv(&argc, &argv, tc->name);
++	if (*origin != '\0') {
++		cmd_append_argv(&argc, &argv, "--origin");
++		cmd_append_argv(&argc, &argv, origin);
++	}
++	cmd_append_argv(&argc, &argv, "--prefix");
++	cmd_append_argv(&argc, &argv, prefix);
++
++	value = cmd_overview_option(s->options, "@overview-key", "g");
++	if (cmd_overview_disabled(value) || *value == '\0') {
++		free(value);
++		value = xstrdup("g");
++	}
++	cmd_append_argv(&argc, &argv, "--toggle");
++	cmd_append_argv(&argc, &argv, value);
++	free(value);
++
++	value = cmd_overview_option(s->options, "@overview-alt-key", "M-g");
++	cmd_append_argv(&argc, &argv, "--alt");
++	cmd_append_argv(&argc, &argv, value);
++	free(value);
++
++	value = cmd_overview_option(s->options, "@overview-refresh-ms", "200");
++	cmd_append_argv(&argc, &argv, "--refresh-ms");
++	cmd_append_argv(&argc, &argv, value);
++	free(value);
++
++	value = cmd_overview_option(s->options, "@overview-active-ms", "1500");
++	cmd_append_argv(&argc, &argv, "--active-ms");
++	cmd_append_argv(&argc, &argv, value);
++	free(value);
++
++	value = cmd_overview_option(s->options, "@overview-min-card-width", "26");
++	cmd_append_argv(&argc, &argv, "--min-w");
++	cmd_append_argv(&argc, &argv, value);
++	free(value);
++
++	value = cmd_overview_option(s->options, "@overview-min-card-height", "7");
++	cmd_append_argv(&argc, &argv, "--min-h");
++	cmd_append_argv(&argc, &argv, value);
++	free(value);
++
++	value = cmd_overview_option(s->options, "@overview-show-clock", "on");
++	if (strcasecmp(value, "off") == 0 || strcasecmp(value, "0") == 0 ||
++	    strcasecmp(value, "no") == 0 ||
++	    strcasecmp(value, "false") == 0)
++		cmd_append_argv(&argc, &argv, "--no-clock");
++	free(value);
++
++	n = (size_t)argc;
++	argv = xreallocarray(argv, n + 1, sizeof *argv);
++	argv[n] = NULL;
++
++	/*
++	 * Commands sent from an unattached CLI client return immediately after
++	 * opening the overlay; commands from an attached client (key bindings,
++	 * command prompt) wait for the popup like display-popup does.
++	 */
++	if (cmdq_get_client(item) == NULL ||
++	    cmdq_get_client(item)->session == NULL)
++		wait = 0;
++
++	cwd = server_client_get_cwd(tc, s);
++	flag = popup_display(popup_flags, BOX_LINES_NONE, item, 0, 0,
++	    tc->tty.sx, tc->tty.sy, NULL, NULL, argc, argv, cwd, "", tc, s,
++	    NULL, NULL, NULL, NULL);
++	cmd_free_argv(argc, argv);
++	if (flag != 0) {
++		cmdq_error(item, "failed to open overview popup");
++		return (CMD_RETURN_ERROR);
++	}
++	return (wait ? CMD_RETURN_WAIT : CMD_RETURN_NORMAL);
++}
+diff --git a/cmd.c b/cmd.c
+index 64fc0bb..00cf8b0 100644
+--- a/cmd.c
++++ b/cmd.c
+@@ -76,6 +76,7 @@ extern const struct cmd_entry cmd_new_session_entry;
+ extern const struct cmd_entry cmd_new_window_entry;
+ extern const struct cmd_entry cmd_next_layout_entry;
+ extern const struct cmd_entry cmd_next_window_entry;
++extern const struct cmd_entry cmd_overview_entry;
+ extern const struct cmd_entry cmd_paste_buffer_entry;
+ extern const struct cmd_entry cmd_pipe_pane_entry;
+ extern const struct cmd_entry cmd_previous_layout_entry;
+@@ -170,6 +171,7 @@ const struct cmd_entry *cmd_table[] = {
+ 	&cmd_new_window_entry,
+ 	&cmd_next_layout_entry,
+ 	&cmd_next_window_entry,
++	&cmd_overview_entry,
+ 	&cmd_paste_buffer_entry,
+ 	&cmd_pipe_pane_entry,
+ 	&cmd_previous_layout_entry,
+diff --git a/overview-ansi.c b/overview-ansi.c
+new file mode 100644
+index 0000000..7606be9
+--- /dev/null
++++ b/overview-ansi.c
+@@ -0,0 +1,1171 @@
++/* overview-ansi.c - UTF-8/ANSI parsing, canvas and diff renderer. */
++
++#include <sys/types.h>
++
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "overview.h"
++
++/* ------------------------------------------------------------------ buffer */
++
++void
++ov_buf_init(OvBuf *b)
++{
++	b->data = NULL;
++	b->len = 0;
++	b->cap = 0;
++}
++
++void
++ov_buf_free(OvBuf *b)
++{
++	free(b->data);
++	ov_buf_init(b);
++}
++
++void
++ov_buf_clear(OvBuf *b)
++{
++	b->len = 0;
++	if (b->data != NULL)
++		b->data[0] = '\0';
++}
++
++static void
++ov_buf_grow(OvBuf *b, size_t need)
++{
++	size_t	newcap;
++	char	*p;
++
++	if (need <= b->cap)
++		return;
++	newcap = b->cap ? b->cap : 256;
++	while (newcap < need)
++		newcap *= 2;
++	p = realloc(b->data, newcap);
++	if (p == NULL)
++		abort();
++	b->data = p;
++	b->cap = newcap;
++}
++
++void
++ov_buf_append(OvBuf *b, const void *data, size_t len)
++{
++	ov_buf_grow(b, b->len + len + 1);
++	memcpy(b->data + b->len, data, len);
++	b->len += len;
++	b->data[b->len] = '\0';
++}
++
++void
++ov_buf_puts(OvBuf *b, const char *s)
++{
++	ov_buf_append(b, s, strlen(s));
++}
++
++void
++ov_buf_putc(OvBuf *b, char c)
++{
++	ov_buf_append(b, &c, 1);
++}
++
++void
++ov_buf_printf(OvBuf *b, const char *fmt, ...)
++{
++	va_list	 ap, ap2;
++	int	 n;
++
++	va_start(ap, fmt);
++	va_copy(ap2, ap);
++	n = vsnprintf(NULL, 0, fmt, ap2);
++	va_end(ap2);
++	if (n > 0) {
++		ov_buf_grow(b, b->len + (size_t)n + 1);
++		vsnprintf(b->data + b->len, (size_t)n + 1, fmt, ap);
++		b->len += (size_t)n;
++	}
++	va_end(ap);
++}
++
++/* ------------------------------------------------------------- UTF-8/width */
++
++int
++ov_utf8_encode(uint32_t cp, char *out)
++{
++	if (cp < 0x80) {
++		out[0] = (char)cp;
++		return (1);
++	}
++	if (cp < 0x800) {
++		out[0] = (char)(0xc0 | (cp >> 6));
++		out[1] = (char)(0x80 | (cp & 0x3f));
++		return (2);
++	}
++	if (cp < 0x10000) {
++		out[0] = (char)(0xe0 | (cp >> 12));
++		out[1] = (char)(0x80 | ((cp >> 6) & 0x3f));
++		out[2] = (char)(0x80 | (cp & 0x3f));
++		return (3);
++	}
++	out[0] = (char)(0xf0 | (cp >> 18));
++	out[1] = (char)(0x80 | ((cp >> 12) & 0x3f));
++	out[2] = (char)(0x80 | ((cp >> 6) & 0x3f));
++	out[3] = (char)(0x80 | (cp & 0x3f));
++	return (4);
++}
++
++/* Returns bytes consumed, 0 if incomplete, or 1 with U+FFFD if invalid. */
++size_t
++ov_utf8_decode(const unsigned char *s, size_t len, uint32_t *cp)
++{
++	size_t		 n, i;
++	uint32_t	 c;
++
++	if (len == 0)
++		return (0);
++	if (s[0] < 0x80) {
++		*cp = s[0];
++		return (1);
++	}
++	if ((s[0] & 0xe0) == 0xc0) {
++		n = 2;
++		c = s[0] & 0x1f;
++	} else if ((s[0] & 0xf0) == 0xe0) {
++		n = 3;
++		c = s[0] & 0x0f;
++	} else if ((s[0] & 0xf8) == 0xf0) {
++		n = 4;
++		c = s[0] & 0x07;
++	} else {
++		*cp = 0xfffd;
++		return (1);
++	}
++	if (len < n)
++		return (0);
++	for (i = 1; i < n; i++) {
++		if ((s[i] & 0xc0) != 0x80) {
++			*cp = 0xfffd;
++			return (1);
++		}
++		c = (c << 6) | (s[i] & 0x3f);
++	}
++	*cp = c;
++	return (n);
++}
++
++static int
++ov_is_combining(uint32_t cp)
++{
++	if (cp >= 0x0300 && cp <= 0x036f)
++		return (1);
++	if (cp >= 0x1ab0 && cp <= 0x1aff)
++		return (1);
++	if (cp >= 0x1dc0 && cp <= 0x1dff)
++		return (1);
++	if (cp >= 0x20d0 && cp <= 0x20ff)
++		return (1);
++	if (cp >= 0xfe20 && cp <= 0xfe2f)
++		return (1);
++	if (cp == 0x200d || cp == 0xfe0e || cp == 0xfe0f)
++		return (1);
++	if (cp >= 0xfe00 && cp <= 0xfe0f)
++		return (1);
++	if (cp == 0x00ad)
++		return (1);
++	if (cp >= 0x200b && cp <= 0x200f)
++		return (1);
++	if (cp >= 0x202a && cp <= 0x202e)
++		return (1);
++	if (cp >= 0x2060 && cp <= 0x206f)
++		return (1);
++	if (cp == 0xfeff)
++		return (1);
++	return (0);
++}
++
++static int
++ov_is_wide(uint32_t cp)
++{
++	if (cp >= 0x1100 && cp <= 0x115f)
++		return (1);
++	if (cp == 0x2329 || cp == 0x232a)
++		return (1);
++	if (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f)
++		return (1);
++	if (cp >= 0xac00 && cp <= 0xd7a3)
++		return (1);
++	if (cp >= 0xf900 && cp <= 0xfaff)
++		return (1);
++	if (cp >= 0xfe10 && cp <= 0xfe19)
++		return (1);
++	if (cp >= 0xfe30 && cp <= 0xfe6f)
++		return (1);
++	if (cp >= 0xff00 && cp <= 0xff60)
++		return (1);
++	if (cp >= 0xffe0 && cp <= 0xffe6)
++		return (1);
++	if (cp >= 0x1f000 && cp <= 0x1faff)
++		return (1);
++	if (cp >= 0x20000 && cp <= 0x3fffd)
++		return (1);
++	return (0);
++}
++
++int
++ov_cp_width(uint32_t cp)
++{
++	if (cp == 0 || cp < 32 || cp == 0x7f)
++		return (0);
++	if (cp < 0x300)
++		return (1);
++	if (ov_is_combining(cp))
++		return (0);
++	if (ov_is_wide(cp))
++		return (2);
++	return (1);
++}
++
++int
++ov_text_width(const char *s)
++{
++	const unsigned char	*p = (const unsigned char *)s;
++	size_t			 len = strlen(s), used;
++	int			 total = 0;
++	uint32_t		 cp;
++
++	while (len > 0) {
++		used = ov_utf8_decode(p, len, &cp);
++		if (used == 0) {
++			p++;
++			len--;
++			continue;
++		}
++		p += used;
++		len -= used;
++		if (cp == '\t')
++			total += 8 - (total % 8);
++		else
++			total += ov_cp_width(cp);
++	}
++	return (total);
++}
++
++void
++ov_truncate(const char *src, int max_width, char *out, size_t outlen)
++{
++	const unsigned char	*p;
++	size_t			 len, used, pos = 0;
++	uint32_t		 cp;
++	int			 w, total = 0, budget, usedw = 0;
++	char			 enc[4];
++	int			 n;
++
++	if (outlen == 0)
++		return;
++	out[0] = '\0';
++	if (max_width <= 0)
++		return;
++	total = ov_text_width(src);
++	if (total <= max_width) {
++		strlcpy(out, src, outlen);
++		return;
++	}
++	budget = max_width - 1; /* ellipsis is one cell */
++	if (budget < 0)
++		budget = 0;
++	p = (const unsigned char *)src;
++	len = strlen(src);
++	while (len > 0) {
++		used = ov_utf8_decode(p, len, &cp);
++		if (used == 0) {
++			p++;
++			len--;
++			continue;
++		}
++		w = ov_cp_width(cp);
++		if (usedw + w > budget)
++			break;
++		if (pos + used + 4 >= outlen)
++			break;
++		memcpy(out + pos, p, used);
++		pos += used;
++		usedw += w;
++		p += used;
++		len -= used;
++	}
++	if (max_width >= 1) {
++		n = ov_utf8_encode(0x2026, enc);
++		if (pos + (size_t)n + 1 <= outlen) {
++			memcpy(out + pos, enc, (size_t)n);
++			pos += (size_t)n;
++		}
++	}
++	out[pos] = '\0';
++}
++
++/* ------------------------------------------------------------- colour pal */
++
++int32_t
++ov_palette_rgb(int index)
++{
++	static const int32_t base16[16] = {
++		OV_RGB(0, 0, 0),
++		OV_RGB(205, 49, 49),
++		OV_RGB(13, 188, 121),
++		OV_RGB(229, 229, 16),
++		OV_RGB(36, 114, 200),
++		OV_RGB(188, 63, 188),
++		OV_RGB(17, 168, 205),
++		OV_RGB(229, 229, 229),
++		OV_RGB(102, 102, 102),
++		OV_RGB(241, 76, 76),
++		OV_RGB(35, 209, 139),
++		OV_RGB(245, 245, 67),
++		OV_RGB(59, 142, 234),
++		OV_RGB(214, 112, 214),
++		OV_RGB(41, 184, 219),
++		OV_RGB(255, 255, 255)
++	};
++	static const int cube[6] = { 0, 95, 135, 175, 215, 255 };
++	int	 n, v;
++
++	if (index < 0)
++		index = 0;
++	if (index < 16)
++		return (base16[index]);
++	if (index < 232) {
++		n = index - 16;
++		return (OV_RGB(cube[n / 36], cube[(n / 6) % 6], cube[n % 6]));
++	}
++	if (index < 256) {
++		v = 8 + (index - 232) * 10;
++		return (OV_RGB(v, v, v));
++	}
++	return (OV_RGB(255, 255, 255));
++}
++
++/* -------------------------------------------------------------- ANSI parse */
++
++typedef struct {
++	OvPCell	*cells;
++	int	 len;
++	int	 cap;
++} OvRow;
++
++typedef struct {
++	int	 fg;
++	int	 bg;
++	int	 attrs;
++} OvStyle;
++
++static void
++ov_row_init(OvRow *r)
++{
++	r->cells = NULL;
++	r->len = 0;
++	r->cap = 0;
++}
++
++static void
++ov_row_append(OvRow *r, const OvPCell *cell)
++{
++	if (r->len == r->cap) {
++		r->cap = r->cap ? r->cap * 2 : 64;
++		r->cells = realloc(r->cells, (size_t)r->cap * sizeof *r->cells);
++		if (r->cells == NULL)
++			abort();
++	}
++	r->cells[r->len++] = *cell;
++}
++
++static OvPCell
++ov_pcell_blank(OvStyle st)
++{
++	OvPCell	c;
++
++	memset(&c, 0, sizeof c);
++	c.ch[0] = ' ';
++	c.width = 1;
++	c.fg = st.fg;
++	c.bg = st.bg;
++	c.attrs = (unsigned char)st.attrs;
++	return (c);
++}
++
++static void
++ov_apply_sgr(OvStyle *st, const int *params, int n)
++{
++	int	 i, p, mode, color;
++
++	if (n == 0) {
++		st->fg = OV_COLOR_NONE;
++		st->bg = OV_COLOR_NONE;
++		st->attrs = 0;
++		return;
++	}
++	for (i = 0; i < n; i++) {
++		p = params[i];
++		switch (p) {
++		case 0:
++			st->fg = OV_COLOR_NONE;
++			st->bg = OV_COLOR_NONE;
++			st->attrs = 0;
++			break;
++		case 1:
++			st->attrs |= OV_A_BOLD;
++			break;
++		case 2:
++			st->attrs |= OV_A_DIM;
++			break;
++		case 3:
++			st->attrs |= OV_A_ITALIC;
++			break;
++		case 4:
++		case 21:
++			st->attrs |= OV_A_UNDERLINE;
++			break;
++		case 5:
++		case 6:
++			st->attrs |= OV_A_BLINK;
++			break;
++		case 7:
++			st->attrs |= OV_A_REVERSE;
++			break;
++		case 9:
++			st->attrs |= OV_A_STRIKE;
++			break;
++		case 22:
++			st->attrs &= ~(OV_A_BOLD | OV_A_DIM);
++			break;
++		case 23:
++			st->attrs &= ~OV_A_ITALIC;
++			break;
++		case 24:
++			st->attrs &= ~OV_A_UNDERLINE;
++			break;
++		case 25:
++			st->attrs &= ~OV_A_BLINK;
++			break;
++		case 27:
++			st->attrs &= ~OV_A_REVERSE;
++			break;
++		case 29:
++			st->attrs &= ~OV_A_STRIKE;
++			break;
++		case 39:
++			st->fg = OV_COLOR_NONE;
++			break;
++		case 49:
++			st->bg = OV_COLOR_NONE;
++			break;
++		case 38:
++		case 48:
++			color = -1;
++			if (i + 1 < n) {
++				mode = params[i + 1];
++				if (mode == 5 && i + 2 < n) {
++					color = ov_palette_rgb(params[i + 2]);
++					i += 2;
++				} else if (mode == 2 && i + 4 < n) {
++					color = OV_RGB(
++					    params[i + 2] < 0 ? 0 :
++					    (params[i + 2] > 255 ? 255 : params[i + 2]),
++					    params[i + 3] < 0 ? 0 :
++					    (params[i + 3] > 255 ? 255 : params[i + 3]),
++					    params[i + 4] < 0 ? 0 :
++					    (params[i + 4] > 255 ? 255 : params[i + 4]));
++					i += 4;
++				}
++			}
++			if (color != -1) {
++				if (p == 38)
++					st->fg = color;
++				else
++					st->bg = color;
++			}
++			break;
++		default:
++			if (p >= 30 && p <= 37)
++				st->fg = ov_palette_rgb(p - 30);
++			else if (p >= 40 && p <= 47)
++				st->bg = ov_palette_rgb(p - 40);
++			else if (p >= 90 && p <= 97)
++				st->fg = ov_palette_rgb(p - 90 + 8);
++			else if (p >= 100 && p <= 107)
++				st->bg = ov_palette_rgb(p - 100 + 8);
++			break;
++		}
++	}
++}
++
++static int
++ov_parse_params(const char *s, size_t len, int *out, int max)
++{
++	int	 n = 0, val = 0, have = 0;
++	size_t	 i;
++
++	if (len == 0) {
++		out[0] = 0;
++		return (1);
++	}
++	for (i = 0; i <= len; i++) {
++		char c = (i < len) ? s[i] : ';';
++
++		if (c == ';' || c == ':') {
++			if (n < max)
++				out[n++] = have ? val : 0;
++			val = 0;
++			have = 0;
++			continue;
++		}
++		if (c >= '0' && c <= '9') {
++			val = val * 10 + (c - '0');
++			have = 1;
++			if (val > 9999)
++				val = 9999;
++		} else {
++			val = 0;
++			have = 0;
++		}
++	}
++	return (n);
++}
++
++static size_t
++ov_skip_escape(const char *text, size_t n, size_t i)
++{
++	size_t	j;
++
++	if (i + 1 >= n)
++		return (n);
++	if (text[i + 1] == '[') {
++		j = i + 2;
++		while (j < n) {
++			unsigned char o = (unsigned char)text[j];
++			if (o >= 0x40 && o <= 0x7e)
++				return (j + 1);
++			j++;
++		}
++		return (n);
++	}
++	if (text[i + 1] == ']') {
++		j = i + 2;
++		while (j < n) {
++			if (text[j] == '\x07')
++				return (j + 1);
++			if (text[j] == '\x1b' && j + 1 < n &&
++			    text[j + 1] == '\\')
++				return (j + 2);
++			j++;
++		}
++		return (n);
++	}
++	if (strchr("()*+-./", text[i + 1]) != NULL) {
++		j = i + 3;
++		return (j > n ? n : j);
++	}
++	j = i + 2;
++	return (j > n ? n : j);
++}
++
++static void
++ov_row_free(OvRow *r)
++{
++	free(r->cells);
++	ov_row_init(r);
++}
++
++void
++ov_parse_capture(const char *text, size_t n, int width, int height,
++    OvParsed *out)
++{
++	OvRow	*rows = NULL;
++	int	 nrows = 0, rcap = 0;
++	OvRow	 cur;
++	OvStyle	 style = { OV_COLOR_NONE, OV_COLOR_NONE, 0 };
++	size_t	 i = 0, used;
++	uint32_t cp;
++	OvPCell	 cell;
++	int	 w, col, j, k, params[256], nparams;
++	unsigned char o;
++	size_t	 clen;
++
++	ov_row_init(&cur);
++	memset(out, 0, sizeof *out);
++	out->width = width;
++	out->height = height;
++
++	while (i < n) {
++		if (text[i] == '\x1b') {
++			if (i + 1 < n && text[i + 1] == '[') {
++				size_t s = i + 2, e = s;
++
++				while (e < n && !((unsigned char)text[e] >= 0x40 &&
++				    (unsigned char)text[e] <= 0x7e))
++					e++;
++				if (e >= n)
++					break;
++				if (text[e] == 'm') {
++					nparams = ov_parse_params(text + s, e - s,
++					    params, 256);
++					ov_apply_sgr(&style, params, nparams);
++				}
++				i = e + 1;
++				continue;
++			}
++			i = ov_skip_escape(text, n, i);
++			continue;
++		}
++		if (text[i] == '\n') {
++			if (nrows == rcap) {
++				rcap = rcap ? rcap * 2 : 16;
++				rows = realloc(rows, (size_t)rcap * sizeof *rows);
++				if (rows == NULL)
++					abort();
++			}
++			rows[nrows++] = cur;
++			ov_row_init(&cur);
++			i++;
++			continue;
++		}
++		if (text[i] == '\r') {
++			i++;
++			continue;
++		}
++		if (text[i] == '\t') {
++			col = 0;
++			for (j = 0; j < cur.len; j++)
++				col += cur.cells[j].width;
++			j = 8 - (col % 8);
++			while (j-- > 0) {
++				cell = ov_pcell_blank(style);
++				ov_row_append(&cur, &cell);
++			}
++			i++;
++			continue;
++		}
++		o = (unsigned char)text[i];
++		if (o < 32 || o == 0x7f) {
++			i++;
++			continue;
++		}
++		used = ov_utf8_decode((const unsigned char *)text + i, n - i,
++		    &cp);
++		if (used == 0) {
++			i++;
++			continue;
++		}
++		i += used;
++		w = ov_cp_width(cp);
++		if (w == 0) {
++			k = cur.len - 1;
++			while (k >= 0 && cur.cells[k].width == 0)
++				k--;
++			if (k >= 0) {
++				clen = strlen(cur.cells[k].ch);
++				if (clen + used < sizeof(cur.cells[k].ch))
++					memcpy(cur.cells[k].ch + clen,
++					    text + i - used, used);
++			}
++			continue;
++		}
++		memset(&cell, 0, sizeof cell);
++		memcpy(cell.ch, text + i - used, used);
++		cell.ch[used] = '\0';
++		cell.width = (unsigned char)w;
++		cell.fg = style.fg;
++		cell.bg = style.bg;
++		cell.attrs = (unsigned char)style.attrs;
++		ov_row_append(&cur, &cell);
++		if (w == 2) {
++			memset(&cell, 0, sizeof cell);
++			cell.width = 0;
++			cell.fg = style.fg;
++			cell.bg = style.bg;
++			cell.attrs = (unsigned char)style.attrs;
++			ov_row_append(&cur, &cell);
++		}
++	}
++	if (cur.len > 0 || nrows == 0) {
++		if (nrows == rcap) {
++			rcap = rcap ? rcap * 2 : 16;
++			rows = realloc(rows, (size_t)rcap * sizeof *rows);
++			if (rows == NULL)
++				abort();
++		}
++		rows[nrows++] = cur;
++		ov_row_init(&cur);
++	} else
++		ov_row_free(&cur);
++
++	if (width <= 0 || height <= 0) {
++		for (j = 0; j < nrows; j++)
++			ov_row_free(&rows[j]);
++		free(rows);
++		return;
++	}
++
++	out->cells = calloc((size_t)width * (size_t)height, sizeof *out->cells);
++	if (out->cells == NULL)
++		abort();
++	out->rows = height;
++	out->width = width;
++	out->height = height;
++	for (col = 0; col < width * height; col++) {
++		out->cells[col].ch[0] = ' ';
++		out->cells[col].width = 1;
++		out->cells[col].fg = OV_COLOR_NONE;
++		out->cells[col].bg = OV_COLOR_NONE;
++		out->cells[col].attrs = 0;
++	}
++
++	k = (nrows > height) ? nrows - height : 0;
++	{
++		int ry = 0;
++
++		for (j = k; j < nrows && ry < height; j++, ry++) {
++			OvPCell *dst = out->cells + (size_t)ry * width;
++			int cx = 0;
++
++			for (col = 0; col < rows[j].len && cx < width;
++			    col++) {
++				OvPCell *src = &rows[j].cells[col];
++
++				if (src->width == 0)
++					continue;
++				if (src->width == 2) {
++					if (cx + 2 > width) {
++						dst[cx] = ov_pcell_blank(style);
++						dst[cx].ch[0] = ' ';
++						dst[cx].fg = src->fg;
++						dst[cx].bg = src->bg;
++						dst[cx].attrs = src->attrs;
++						dst[cx].width = 1;
++						cx++;
++						continue;
++					}
++					dst[cx] = *src;
++					dst[cx + 1] = *src;
++					dst[cx + 1].ch[0] = '\0';
++					dst[cx + 1].width = 0;
++					cx += 2;
++				} else {
++					dst[cx] = *src;
++					cx++;
++				}
++			}
++		}
++	}
++	for (j = 0; j < nrows; j++)
++		ov_row_free(&rows[j]);
++	free(rows);
++}
++
++void
++ov_parsed_free(OvParsed *p)
++{
++	free(p->cells);
++	memset(p, 0, sizeof *p);
++}
++
++/* ------------------------------------------------------------------ canvas */
++
++static OvGCell
++ov_blank_cell(int32_t bg)
++{
++	OvGCell c;
++
++	memset(&c, 0, sizeof c);
++	c.ch[0] = ' ';
++	c.width = 1;
++	c.fg = OV_COLOR_NONE;
++	c.bg = bg;
++	c.attrs = 0;
++	return (c);
++}
++
++void
++ov_canvas_init(OvCanvas *c, int cols, int rows, int32_t bg)
++{
++	int i;
++
++	memset(c, 0, sizeof *c);
++	c->cols = cols < 0 ? 0 : cols;
++	c->rows = rows < 0 ? 0 : rows;
++	c->default_bg = bg;
++	c->cells = calloc((size_t)c->cols * (size_t)c->rows,
++	    sizeof *c->cells);
++	if (c->cells == NULL && c->cols > 0 && c->rows > 0)
++		abort();
++	for (i = 0; i < c->cols * c->rows; i++)
++		c->cells[i] = ov_blank_cell(bg);
++}
++
++void
++ov_canvas_free(OvCanvas *c)
++{
++	free(c->cells);
++	memset(c, 0, sizeof *c);
++}
++
++void
++ov_canvas_clear(OvCanvas *c, int32_t bg)
++{
++	int i;
++
++	if (bg < 0)
++		bg = c->default_bg;
++	for (i = 0; i < c->cols * c->rows; i++)
++		c->cells[i] = ov_blank_cell(bg);
++}
++
++static void
++ov_erase_wide_at(OvCanvas *c, OvGCell *row, int x)
++{
++	if (x < 0 || x >= c->cols)
++		return;
++	if (row[x].width == 0) {
++		if (x > 0)
++			row[x - 1] = ov_blank_cell(row[x - 1].bg);
++		row[x] = ov_blank_cell(row[x].bg);
++	} else if (row[x].width == 2) {
++		row[x] = ov_blank_cell(row[x].bg);
++		if (x + 1 < c->cols)
++			row[x + 1] = ov_blank_cell(row[x + 1].bg);
++	}
++}
++
++int
++ov_canvas_put(OvCanvas *c, int x, int y, const char *ch, int32_t fg,
++    int32_t bg, int attrs)
++{
++	OvGCell	*row;
++	uint32_t cp;
++	size_t	 used;
++	int	 w, xx;
++	char	 enc[4];
++	char	 tmp[32];
++	size_t	 len;
++
++	if (y < 0 || y >= c->rows || ch == NULL || *ch == '\0')
++		return (0);
++	row = c->cells + (size_t)y * c->cols;
++	used = ov_utf8_decode((const unsigned char *)ch, strlen(ch), &cp);
++	if (used == 0)
++		return (0);
++	w = ov_cp_width(cp);
++	if (w == 0) {
++		xx = (x < c->cols ? x : c->cols) - 1;
++		while (xx >= 0 && row[xx].width == 0)
++			xx--;
++		if (xx >= 0) {
++			len = strlen(row[xx].ch);
++			ov_utf8_encode(cp, enc);
++			if (len + used < sizeof(row[xx].ch))
++				memcpy(row[xx].ch + len, enc, used);
++		}
++		return (0);
++	}
++	if (x < 0 || x >= c->cols)
++		return (0);
++	if (w == 2 && x + 1 >= c->cols) {
++		strlcpy(tmp, " ", sizeof tmp);
++		w = 1;
++	} else
++		strlcpy(tmp, ch, sizeof tmp);
++	if (w == 2) {
++		ov_erase_wide_at(c, row, x);
++		ov_erase_wide_at(c, row, x + 1);
++		memset(&row[x], 0, sizeof row[x]);
++		strlcpy(row[x].ch, tmp, sizeof row[x].ch);
++		row[x].width = 2;
++		row[x].fg = fg;
++		row[x].bg = bg;
++		row[x].attrs = (unsigned char)attrs;
++		memset(&row[x + 1], 0, sizeof row[x + 1]);
++		row[x + 1].ch[0] = '\0';
++		row[x + 1].width = 0;
++		row[x + 1].fg = fg;
++		row[x + 1].bg = bg;
++		row[x + 1].attrs = (unsigned char)attrs;
++	} else {
++		ov_erase_wide_at(c, row, x);
++		memset(&row[x], 0, sizeof row[x]);
++		strlcpy(row[x].ch, tmp, sizeof row[x].ch);
++		row[x].width = 1;
++		row[x].fg = fg;
++		row[x].bg = bg;
++		row[x].attrs = (unsigned char)attrs;
++	}
++	return (w);
++}
++
++int
++ov_canvas_text(OvCanvas *c, int x, int y, const char *text, int32_t fg,
++    int32_t bg, int attrs, int max_w)
++{
++	const unsigned char	*p;
++	size_t			 len, used;
++	uint32_t		 cp;
++	int			 limit, cx = x, w, spaces;
++	char			 enc[5];
++
++	if (y < 0 || y >= c->rows || text == NULL)
++		return (x);
++	limit = c->cols;
++	if (max_w >= 0 && x + max_w < limit)
++		limit = x + max_w;
++	if (limit < 0)
++		limit = 0;
++	p = (const unsigned char *)text;
++	len = strlen(text);
++	while (len > 0) {
++		used = ov_utf8_decode(p, len, &cp);
++		if (used == 0) {
++			p++;
++			len--;
++			continue;
++		}
++		p += used;
++		len -= used;
++		if (cp == '\n')
++			continue;
++		if (cp == '\t') {
++			spaces = 8 - ((cx < 0 ? 0 : cx) % 8);
++			while (spaces-- > 0) {
++				if (cx >= limit)
++					break;
++				cx += ov_canvas_put(c, cx, y, " ", fg, bg,
++				    attrs);
++			}
++			continue;
++		}
++		w = ov_cp_width(cp);
++		if (w == 0) {
++			ov_canvas_put(c, cx, y, (const char *)(p - used), fg,
++			    bg, attrs);
++			continue;
++		}
++		if (cx < 0) {
++			cx += w;
++			continue;
++		}
++		if (cx + w > limit)
++			break;
++		ov_utf8_encode(cp, enc);
++		enc[used] = '\0';
++		cx += ov_canvas_put(c, cx, y, enc, fg, bg, attrs);
++	}
++	return (cx);
++}
++
++void
++ov_canvas_fill(OvCanvas *c, int x, int y, int w, int h, const char *ch,
++    int32_t fg, int32_t bg, int attrs)
++{
++	int	 x0 = x < 0 ? 0 : x, x1 = x + w, y0 = y < 0 ? 0 : y;
++	int	 y1 = y + h, xx, yy;
++
++	if (x1 > c->cols)
++		x1 = c->cols;
++	if (y1 > c->rows)
++		y1 = c->rows;
++	if (x0 >= x1 || y0 >= y1)
++		return;
++	if (ch == NULL || strcmp(ch, " ") == 0) {
++		OvGCell blank = ov_blank_cell(bg);
++
++		blank.fg = fg;
++		blank.attrs = (unsigned char)attrs;
++		for (yy = y0; yy < y1; yy++) {
++			for (xx = x0; xx < x1; xx++)
++				c->cells[(size_t)yy * c->cols + xx] = blank;
++		}
++		return;
++	}
++	for (yy = y0; yy < y1; yy++) {
++		for (xx = x0; xx < x1; xx++)
++			ov_canvas_put(c, xx, yy, ch, fg, bg, attrs);
++	}
++}
++
++void
++ov_canvas_hline(OvCanvas *c, int x, int y, int w, const char *ch, int32_t fg,
++    int32_t bg, int attrs)
++{
++	int	 cx = x, remaining = w, wch;
++	uint32_t cp;
++	size_t	 used;
++
++	if (y < 0 || y >= c->rows)
++		return;
++	if (ch == NULL || *ch == '\0')
++		return;
++	if (strcmp(ch, " ") == 0) {
++		ov_canvas_fill(c, x, y, w, 1, " ", fg, bg, attrs);
++		return;
++	}
++	used = ov_utf8_decode((const unsigned char *)ch, strlen(ch), &cp);
++	if (used == 0)
++		return;
++	wch = ov_cp_width(cp);
++	if (wch <= 0)
++		return;
++	while (remaining > 0) {
++		if (cx + wch > c->cols)
++			break;
++		if (cx >= 0)
++			ov_canvas_put(c, cx, y, ch, fg, bg, attrs);
++		cx += wch;
++		remaining -= wch;
++	}
++}
++
++void
++ov_canvas_vline(OvCanvas *c, int x, int y, int h, const char *ch, int32_t fg,
++    int32_t bg, int attrs)
++{
++	int	 yy, y0 = y < 0 ? 0 : y, y1 = y + h;
++
++	if (x < 0 || x >= c->cols)
++		return;
++	if (y1 > c->rows)
++		y1 = c->rows;
++	for (yy = y0; yy < y1; yy++)
++		ov_canvas_put(c, x, yy, ch, fg, bg, attrs);
++}
++
++/* ----------------------------------------------------------------- renderer */
++
++void
++ov_renderer_init(OvRenderer *r)
++{
++	memset(r, 0, sizeof *r);
++}
++
++void
++ov_renderer_free(OvRenderer *r)
++{
++	if (r->valid)
++		ov_canvas_free(&r->prev);
++	memset(r, 0, sizeof *r);
++}
++
++static int
++ov_gcell_same(const OvGCell *a, const OvGCell *b)
++{
++	if (a->width != b->width || a->fg != b->fg || a->bg != b->bg ||
++	    a->attrs != b->attrs)
++		return (0);
++	return (strcmp(a->ch, b->ch) == 0);
++}
++
++static void
++ov_emit_sgr(OvBuf *out, const OvGCell *cell)
++{
++	ov_buf_puts(out, "\x1b[0");
++	if (cell->attrs & OV_A_BOLD)
++		ov_buf_puts(out, ";1");
++	if (cell->attrs & OV_A_DIM)
++		ov_buf_puts(out, ";2");
++	if (cell->attrs & OV_A_ITALIC)
++		ov_buf_puts(out, ";3");
++	if (cell->attrs & OV_A_UNDERLINE)
++		ov_buf_puts(out, ";4");
++	if (cell->attrs & OV_A_BLINK)
++		ov_buf_puts(out, ";5");
++	if (cell->attrs & OV_A_REVERSE)
++		ov_buf_puts(out, ";7");
++	if (cell->attrs & OV_A_STRIKE)
++		ov_buf_puts(out, ";9");
++	if (cell->fg != OV_COLOR_NONE)
++		ov_buf_printf(out, ";38;2;%d;%d;%d", OV_RGB_R(cell->fg),
++		    OV_RGB_G(cell->fg), OV_RGB_B(cell->fg));
++	if (cell->bg != OV_COLOR_NONE)
++		ov_buf_printf(out, ";48;2;%d;%d;%d", OV_RGB_R(cell->bg),
++		    OV_RGB_G(cell->bg), OV_RGB_B(cell->bg));
++	ov_buf_putc(out, 'm');
++}
++
++static void
++ov_emit_range(OvBuf *out, const OvGCell *row, int start, int end)
++{
++	int		x, have = 0, last_fg = 0, last_bg = 0, last_attr = 0;
++	const OvGCell	*cell;
++
++	for (x = start; x < end; x++) {
++		cell = &row[x];
++		if (cell->width == 0)
++			continue;
++		if (!have || cell->fg != last_fg || cell->bg != last_bg ||
++		    cell->attrs != last_attr) {
++			ov_emit_sgr(out, cell);
++			last_fg = cell->fg;
++			last_bg = cell->bg;
++			last_attr = cell->attrs;
++			have = 1;
++		}
++		ov_buf_puts(out, cell->ch);
++	}
++	ov_buf_puts(out, "\x1b[0m");
++}
++
++void
++ov_renderer_render(OvRenderer *r, const OvCanvas *c, OvBuf *out)
++{
++	int		 full, y, x, start, end;
++	const OvGCell	*cur_row, *old_row;
++	size_t		 count;
++
++	full = !r->valid || r->prev.cols != c->cols || r->prev.rows != c->rows;
++	if (full) {
++		ov_buf_puts(out, "\x1b[0m\x1b[2J");
++		for (y = 0; y < c->rows; y++) {
++			ov_buf_printf(out, "\x1b[%d;1H", y + 1);
++			ov_emit_range(out, c->cells + (size_t)y * c->cols, 0,
++			    c->cols);
++		}
++	} else {
++		for (y = 0; y < c->rows; y++) {
++			cur_row = c->cells + (size_t)y * c->cols;
++			old_row = r->prev.cells + (size_t)y * c->cols;
++			x = 0;
++			while (x < c->cols) {
++				if (ov_gcell_same(&cur_row[x], &old_row[x])) {
++					x++;
++					continue;
++				}
++				start = x;
++				while (x < c->cols &&
++				    !ov_gcell_same(&cur_row[x], &old_row[x]))
++					x++;
++				end = x;
++				while (start > 0 &&
++				    (cur_row[start].width == 0 ||
++				    old_row[start].width == 0))
++					start--;
++				while (end < c->cols &&
++				    (cur_row[end - 1].width == 2 ||
++				    old_row[end - 1].width == 2))
++					end++;
++				ov_buf_printf(out, "\x1b[%d;%dH", y + 1,
++				    start + 1);
++				ov_emit_range(out, cur_row, start, end);
++			}
++		}
++	}
++
++	if (full) {
++		if (r->valid)
++			ov_canvas_free(&r->prev);
++		ov_canvas_init(&r->prev, c->cols, c->rows, c->default_bg);
++		r->valid = 1;
++	}
++	count = (size_t)c->cols * (size_t)c->rows;
++	if (count > 0)
++		memcpy(r->prev.cells, c->cells, count * sizeof *c->cells);
++}
+diff --git a/overview-keys.c b/overview-keys.c
+new file mode 100644
+index 0000000..a7f765e
+--- /dev/null
++++ b/overview-keys.c
+@@ -0,0 +1,344 @@
++/* overview-keys.c - raw terminal key/mouse decoder. */
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "overview.h"
++
++static int
++ov_utf8_len_b(unsigned char b)
++{
++	if (b < 0x80)
++		return (1);
++	if (b >= 0xc0 && b < 0xe0)
++		return (2);
++	if (b >= 0xe0 && b < 0xf0)
++		return (3);
++	if (b >= 0xf0 && b < 0xf8)
++		return (4);
++	return (1);
++}
++
++static int
++ov_named_from_final(unsigned char c)
++{
++	switch (c) {
++	case 'A':
++		return (OV_UP);
++	case 'B':
++		return (OV_DOWN);
++	case 'C':
++		return (OV_RIGHT);
++	case 'D':
++		return (OV_LEFT);
++	case 'H':
++		return (OV_HOME);
++	case 'F':
++		return (OV_END);
++	case 'Z':
++		return (OV_BACKTAB);
++	default:
++		return (OV_NONE);
++	}
++}
++
++static int
++ov_named_from_tilde(int num)
++{
++	switch (num) {
++	case 1:
++		return (OV_HOME);
++	case 2:
++		return (OV_INSERT);
++	case 3:
++		return (OV_DELETE);
++	case 4:
++		return (OV_END);
++	case 5:
++		return (OV_PGUP);
++	case 6:
++		return (OV_PGDN);
++	case 7:
++		return (OV_HOME);
++	case 8:
++		return (OV_END);
++	case 11:
++		return (OV_F1);
++	case 12:
++		return (OV_F2);
++	case 13:
++		return (OV_F3);
++	case 14:
++		return (OV_F4);
++	case 15:
++		return (OV_F5);
++	case 17:
++		return (OV_F6);
++	case 18:
++		return (OV_F7);
++	case 19:
++		return (OV_F8);
++	case 20:
++		return (OV_F9);
++	case 21:
++		return (OV_F10);
++	case 23:
++		return (OV_F11);
++	case 24:
++		return (OV_F12);
++	default:
++		return (OV_NONE);
++	}
++}
++
++static int
++ov_parse_mouse(const unsigned char *s, size_t len, int press, OvKey *key)
++{
++	int	 vals[3], field, val, have;
++	size_t	 pos = 0;
++
++	memset(vals, 0, sizeof vals);
++	for (field = 0; field < 3; field++) {
++		val = 0;
++		have = 0;
++		while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
++			val = val * 10 + (s[pos] - '0');
++			pos++;
++			have = 1;
++		}
++		if (!have)
++			return (0);
++		vals[field] = val;
++		if (field < 2) {
++			if (pos >= len || s[pos] != ';')
++				return (0);
++			pos++;
++		}
++	}
++	if (pos != len)
++		return (0);
++	key->kind = OV_KEY_MOUSE;
++	key->mouse_b = vals[0];
++	key->mouse_x = vals[1] - 1;
++	key->mouse_y = vals[2] - 1;
++	key->mouse_press = press;
++	return (1);
++}
++
++/* Returns: 1 = key produced, 0 = no key (skip), -1 = need more data. */
++static int
++ov_keydec_parse_one(const unsigned char *buf, size_t n, OvKey *key,
++    size_t *consumed)
++{
++	size_t		 need, j, bodylen;
++	unsigned char	 b0, b1;
++	uint32_t	 cp;
++	int		 final, num, p;
++	size_t		 i, got;
++
++	*consumed = 0;
++	memset(key, 0, sizeof *key);
++	if (n == 0)
++		return (-1);
++	b0 = buf[0];
++	if (b0 != 0x1b) {
++		if (b0 == 0x0d || b0 == 0x0a) {
++			key->kind = OV_KEY_NAMED;
++			key->named = OV_ENTER;
++			*consumed = 1;
++			return (1);
++		}
++		if (b0 == 0x09) {
++			key->kind = OV_KEY_NAMED;
++			key->named = OV_TAB;
++			*consumed = 1;
++			return (1);
++		}
++		if (b0 == 0x7f) {
++			key->kind = OV_KEY_NAMED;
++			key->named = OV_BACKSPACE;
++			*consumed = 1;
++			return (1);
++		}
++		if (b0 < 0x20) {
++			key->kind = OV_KEY_CTRL;
++			key->code = b0;
++			*consumed = 1;
++			return (1);
++		}
++		need = (size_t)ov_utf8_len_b(b0);
++		if (n < need)
++			return (-1);
++		got = ov_utf8_decode(buf, need, &cp);
++		if (got == 0 || got < need) {
++			*consumed = 1;
++			return (0);
++		}
++		key->kind = OV_KEY_CHAR;
++		key->cp = cp;
++		*consumed = got;
++		return (1);
++	}
++
++	if (n == 1)
++		return (-1);
++	b1 = buf[1];
++	if (b1 == '[') {
++		j = 2;
++		while (j < n && !(buf[j] >= 0x40 && buf[j] <= 0x7e))
++			j++;
++		if (j >= n)
++			return (-1);
++		final = buf[j];
++		bodylen = j - 2;
++		*consumed = j + 1;
++		if (bodylen > 0 && buf[2] == '<' && (final == 'M' ||
++		    final == 'm')) {
++			if (ov_parse_mouse(buf + 3, bodylen - 1, final == 'M',
++			    key))
++				return (1);
++			return (0);
++		}
++		p = ov_named_from_final((unsigned char)final);
++		if (p != OV_NONE) {
++			key->kind = OV_KEY_NAMED;
++			key->named = p;
++			return (1);
++		}
++		if (final == '~') {
++			num = 0;
++			for (i = 0; i < bodylen && buf[2 + i] != ';'; i++) {
++				if (buf[2 + i] >= '0' && buf[2 + i] <= '9')
++					num = num * 10 + (buf[2 + i] - '0');
++			}
++			p = ov_named_from_tilde(num);
++			if (p != OV_NONE) {
++				key->kind = OV_KEY_NAMED;
++				key->named = p;
++				return (1);
++			}
++		}
++		return (0);
++	}
++	if (b1 == 'O') {
++		if (n < 3)
++			return (-1);
++		final = buf[2];
++		*consumed = 3;
++		p = ov_named_from_final((unsigned char)final);
++		if (p != OV_NONE) {
++			key->kind = OV_KEY_NAMED;
++			key->named = p;
++			return (1);
++		}
++		return (0);
++	}
++	if (b1 == 0x1b) {
++		key->kind = OV_KEY_NAMED;
++		key->named = OV_ESC;
++		*consumed = 1;
++		return (1);
++	}
++	/* Alt + UTF-8 character. */
++	need = (size_t)ov_utf8_len_b(b1);
++	if (n < 1 + need)
++		return (-1);
++	got = ov_utf8_decode(buf + 1, need, &cp);
++	if (got == 0 || got < need) {
++		*consumed = 2;
++		return (0);
++	}
++	key->kind = OV_KEY_ALT;
++	key->cp = cp;
++	*consumed = 1 + got;
++	return (1);
++}
++
++static void
++ov_keyvec_append(OvKeyVec *v, const OvKey *key)
++{
++	if (v->n == v->cap) {
++		v->cap = v->cap ? v->cap * 2 : 16;
++		v->items = realloc(v->items, v->cap * sizeof *v->items);
++		if (v->items == NULL)
++			abort();
++	}
++	v->items[v->n++] = *key;
++}
++
++void
++ov_keyvec_clear(OvKeyVec *v)
++{
++	v->n = 0;
++}
++
++void
++ov_keyvec_free(OvKeyVec *v)
++{
++	free(v->items);
++	memset(v, 0, sizeof *v);
++}
++
++void
++ov_keydec_init(OvKeyDecoder *d)
++{
++	memset(d, 0, sizeof *d);
++	d->esc_deadline = -1.0;
++	d->esc_timeout = 0.06;
++}
++
++void
++ov_keydec_feed(OvKeyDecoder *d, const unsigned char *data, size_t n,
++    double now, OvKeyVec *out)
++{
++	OvKey	 key;
++	size_t	 consumed;
++	int	 r;
++
++	if (n > sizeof(d->buf) - d->len)
++		n = sizeof(d->buf) - d->len;
++	if (n > 0) {
++		memcpy(d->buf + d->len, data, n);
++		d->len += n;
++	}
++	while (d->len > 0) {
++		r = ov_keydec_parse_one(d->buf, d->len, &key, &consumed);
++		if (r < 0) {
++			if (d->len == 1 && d->buf[0] == 0x1b &&
++			    d->esc_deadline < 0)
++				d->esc_deadline = now + d->esc_timeout;
++			break;
++		}
++		if (consumed == 0)
++			break;
++		if (d->len > consumed)
++			memmove(d->buf, d->buf + consumed, d->len - consumed);
++		d->len -= consumed;
++		if (r == 1)
++			ov_keyvec_append(out, &key);
++	}
++	if (d->len == 0)
++		d->esc_deadline = -1.0;
++}
++
++void
++ov_keydec_tick(OvKeyDecoder *d, double now, OvKeyVec *out)
++{
++	OvKey key;
++
++	if (d->len == 1 && d->buf[0] == 0x1b && d->esc_deadline >= 0 &&
++	    now >= d->esc_deadline) {
++		d->len = 0;
++		d->esc_deadline = -1.0;
++		memset(&key, 0, sizeof key);
++		key.kind = OV_KEY_NAMED;
++		key.named = OV_ESC;
++		ov_keyvec_append(out, &key);
++	}
++}
++
++double
++ov_keydec_deadline(const OvKeyDecoder *d)
++{
++	return (d->esc_deadline);
++}
+diff --git a/overview-tui.c b/overview-tui.c
+new file mode 100644
+index 0000000..54072b6
+--- /dev/null
++++ b/overview-tui.c
+@@ -0,0 +1,2806 @@
++/* overview-tui.c - native tmux overview overlay TUI (runs in a popup). */
++
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <sys/ioctl.h>
++#include <sys/select.h>
++
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <math.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <termios.h>
++#include <time.h>
++#include <unistd.h>
++
++#include "overview.h"
++
++#define OV_SEP '\x1f'
++#define OV_GAP_X 1
++#define OV_GAP_Y 0
++
++#define OV_MODE_GRID 0
++#define OV_MODE_PEEK 1
++
++#define OV_MSG_PEEK_CLOSED "窥视中的终端已关闭，已返回总览"
++#define OV_MSG_SEL_CLOSED "目标终端已关闭，焦点已顺移至相邻终端"
++#define OV_MSG_JUMP_FAILED "跳转失败 · 目标终端可能已关闭"
++#define OV_MSG_NO_PANES "没有可观测的终端 · 等待 tmux 会话"
++#define OV_MSG_WAIT_OUTPUT "等待输出…"
++#define OV_MSG_TOO_SMALL "窗口过小，无法显示总览"
++
++/* Theme colours (0xRRGGBB). */
++#define C_BG 0x0b0f17
++#define C_TOP_BG 0x121a2a
++#define C_TOP_FG 0xe8eef8
++#define C_TOP_MUTED 0x7f90a8
++#define C_TOP_SEP 0x2a3750
++#define C_ACCENT 0x5ec8ff
++#define C_CARD_BG 0x070b12
++#define C_CARD_TEXT 0xd7dee9
++#define C_CARD_PLACEHOLDER 0x4b5b73
++#define C_IDLE_BORDER 0x334155
++#define C_IDLE_TITLE_BG 0x162131
++#define C_IDLE_TITLE_FG 0xa8b8ce
++#define C_IDLE_META 0x6b7c95
++#define C_ACTIVE_BORDER 0xf6b73c
++#define C_ACTIVE_TITLE_BG 0x3a2a0b
++#define C_ACTIVE_TITLE_FG 0xffe3a1
++#define C_LIVE_GREEN 0x6ee7a0
++#define C_SEL_BORDER 0x67e8f9
++#define C_SEL_TITLE_BG 0x0e5f83
++#define C_SEL_TITLE_FG 0xffffff
++#define C_SEL_META 0xc9f1ff
++#define C_ZOOM_BADGE_FG 0xf0abfc
++#define C_FOOT_BG 0x0f1726
++#define C_FOOT_FG 0x8ea3bf
++#define C_FOOT_KEY_BG 0x1d2a3f
++#define C_FOOT_KEY_FG 0xe2ecf9
++#define C_FOOT_SEP 0x2b3a52
++#define C_TOAST_BG 0x3a2a10
++#define C_TOAST_FG 0xffe1a3
++#define C_TOAST_INFO_BG 0x12324a
++#define C_TOAST_INFO_FG 0xd7f1ff
++#define C_PILL_BG 0x1e3a5f
++#define C_PILL_FG 0xd6ecff
++#define C_PILL_ACTIVE_BG 0x7a4c0a
++#define C_PILL_ACTIVE_FG 0xffe6b0
++
++#define C_TOAST_INFO 0
++#define C_TOAST_WARN 1
++
++#define OV_INIT_SEQ "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H" \
++	"\x1b[?1000h\x1b[?1006h"
++#define OV_CLEANUP_SEQ "\x1b[?1000l\x1b[?1006l\x1b[?25h" \
++	"\x1b[0m\x1b[?1049l"
++
++#define OV_LIST_FORMAT \
++	"#{pane_id}\x1f#{session_id}\x1f#{session_name}\x1f" \
++	"#{window_id}\x1f#{window_index}\x1f#{window_name}\x1f" \
++	"#{window_active}\x1f#{window_zoomed_flag}\x1f#{pane_index}\x1f" \
++	"#{pane_active}\x1f#{pane_width}\x1f#{pane_height}\x1f" \
++	"#{pane_current_command}\x1f#{pane_current_path}\x1f" \
++	"#{pane_title}\x1f#{pane_pid}"
++
++#define OV_ID_LEN 16
++#define OV_NAME_LEN 128
++#define OV_TEXT_LEN 512
++#define OV_CMD_LEN 256
++#define OV_AUX_LEN 64
++
++/* ------------------------------------------------------------------ types */
++
++typedef struct {
++	char	client[OV_TEXT_LEN];
++	char	origin_pane[OV_ID_LEN];
++	int	has_origin;
++	char	prefix[OV_AUX_LEN];
++	char	toggle_key[OV_AUX_LEN];
++	char	alt_key[OV_AUX_LEN];
++	uint32_t toggle_cp;
++	int	alt_cp;		/* -1 disabled */
++	double	refresh_interval;
++	double	active_hold;
++	double	toast_duration;
++	int	min_card_w;
++	int	min_card_h;
++	int	show_clock;
++} OvConfig;
++
++typedef struct {
++	char	pane_id[OV_ID_LEN];
++	char	session_id[OV_ID_LEN];
++	char	session_name[OV_NAME_LEN];
++	char	window_id[OV_ID_LEN];
++	char	window_index[OV_AUX_LEN];
++	char	window_name[OV_NAME_LEN];
++	int	window_active;
++	int	window_zoomed;
++	char	pane_index[OV_AUX_LEN];
++	int	pane_active;
++	int	width;
++	int	height;
++	char	command[OV_CMD_LEN];
++	char	path[OV_TEXT_LEN];
++	char	title[OV_TEXT_LEN];
++	int	pid;
++} OvPane;
++
++typedef struct {
++	uint64_t	a;
++	uint64_t	b;
++} OvHash;
++
++typedef struct {
++	char	 pane_id[OV_ID_LEN];
++	int	 has_hash;
++	OvHash	 hash;
++	int	 has_key;
++	OvHash	 key_hash;
++	int	 key_w;
++	int	 key_h;
++	int	 has_parsed;
++	OvParsed parsed;
++	double	 active_until;
++} OvEntry;
++
++typedef struct {
++	int	x;
++	int	y;
++	int	w;
++	int	h;
++} OvRect;
++
++typedef struct {
++	int	cols;
++	int	rows;
++	int	page_size;
++	int	page_count;
++	int	ncards;
++	OvRect	*cards;
++} OvLayout;
++
++typedef struct {
++	OvConfig	cfg;
++	char		self_path[PATH_MAX];
++
++	int		cols;
++	int		rows;
++
++	OvPane		*panes;
++	int		 npanes;
++	int		 cap_panes;
++
++	char		 selected_id[OV_ID_LEN];
++	int		 has_selected;
++
++	int		 mode;
++	char		 peek_id[OV_ID_LEN];
++	int		 peek_scroll;
++
++	OvEntry		*entries;
++	int		 nentries;
++	int		 cap_entries;
++
++	int		 initialized;
++	double		 last_poll;
++	int		 dirty;
++	int		 running;
++
++	char		 toast_text[OV_TEXT_LEN];
++	int		 toast_kind;
++	double		 toast_until;
++
++	int		 chord_pending;
++	double		 chord_until;
++
++	char		 last_click_id[OV_ID_LEN];
++	double		 last_click_time;
++
++	int		 layout_valid;
++	int		 l_aw;
++	int		 l_ah;
++	int		 l_n;
++	int		 l_minw;
++	int		 l_minh;
++	OvLayout	 layout;
++} OvApp;
++
++typedef struct {
++	char	*out;
++	size_t	 len;
++	int	 status;
++} OvCmdResult;
++
++/* --------------------------------------------------------------- utilities */
++
++static double
++ov_now(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++		return ((double)time(NULL));
++	return ((double)ts.tv_sec + (double)ts.tv_nsec / 1e9);
++}
++
++static int
++ov_min_int(int a, int b)
++{
++	return (a < b ? a : b);
++}
++
++static int
++ov_max_int(int a, int b)
++{
++	return (a > b ? a : b);
++}
++
++static void
++ov_copy_field(char *dst, size_t cap, const char *src, size_t len)
++{
++	if (cap == 0)
++		return;
++	if (len >= cap)
++		len = cap - 1;
++	memcpy(dst, src, len);
++	dst[len] = '\0';
++}
++
++static int
++ov_parse_int_str(const char *s, int def)
++{
++	char	*end;
++	long	 v;
++
++	if (s == NULL)
++		return (def);
++	while (*s == ' ' || *s == '\t')
++		s++;
++	if (*s == '\0')
++		return (def);
++	errno = 0;
++	v = strtol(s, &end, 10);
++	if (end == s)
++		return (def);
++	if (v > INT_MAX)
++		return (INT_MAX);
++	if (v < INT_MIN)
++		return (INT_MIN);
++	return ((int)v);
++}
++
++static int
++ov_id_number(const char *s)
++{
++	long	v = 0;
++	int	have = 0;
++
++	if (s == NULL)
++		return (0);
++	for (; *s != '\0'; s++) {
++		if (*s >= '0' && *s <= '9') {
++			have = 1;
++			v = v * 10 + (*s - '0');
++			if (v > INT_MAX)
++				return (INT_MAX);
++		}
++	}
++	return (have ? (int)v : 0);
++}
++
++static uint32_t
++ov_first_cp(const char *s)
++{
++	uint32_t	cp;
++
++	if (s == NULL || *s == '\0')
++		return (0);
++	if (ov_utf8_decode((const unsigned char *)s, strlen(s), &cp) == 0)
++		return (0);
++	return (cp);
++}
++
++static uint32_t
++ov_last_cp(const char *s)
++{
++	const unsigned char	*p;
++	size_t			 len, used;
++	uint32_t		 cp, last = 0;
++
++	if (s == NULL || *s == '\0')
++		return (0);
++	p = (const unsigned char *)s;
++	len = strlen(s);
++	while (len > 0) {
++		used = ov_utf8_decode(p, len, &cp);
++		if (used == 0 || used > len)
++			break;
++		last = cp;
++		p += used;
++		len -= used;
++	}
++	return (last);
++}
++
++static int
++ov_is_disabled(const char *v)
++{
++	if (v == NULL || *v == '\0')
++		return (1);
++	return (strcasecmp(v, "off") == 0 || strcasecmp(v, "none") == 0 ||
++	    strcasecmp(v, "disabled") == 0);
++}
++
++static uint32_t
++ov_toggle_codepoint(const char *toggle)
++{
++	if (toggle == NULL || *toggle == '\0')
++		return ('g');
++	if (strcasecmp(toggle, "space") == 0)
++		return (' ');
++	return (ov_last_cp(toggle));
++}
++
++static int
++ov_alt_codepoint(const char *alt)
++{
++	const char	*p;
++	uint32_t	 cp;
++
++	if (ov_is_disabled(alt))
++		return (-1);
++	if (strcasecmp(alt, "space") == 0)
++		return (' ');
++	p = alt;
++	if ((p[0] == 'M' || p[0] == 'm') && p[1] == '-')
++		p += 2;
++	cp = ov_first_cp(p);
++	if (cp == 0)
++		return (-1);
++	return ((int)cp);
++}
++
++static int
++ov_key_is_prefix(const char *prefix, const OvKey *key)
++{
++	uint32_t	 cp;
++	int		 byte;
++
++	if (prefix == NULL || *prefix == '\0')
++		prefix = "C-b";
++	if (strncasecmp(prefix, "C-", 2) == 0 && prefix[2] != '\0') {
++		unsigned char ch = (unsigned char)prefix[2];
++
++		if (ch >= 'A' && ch <= 'Z')
++			ch = (unsigned char)(ch - 'A' + 'a');
++		byte = -1;
++		if (ch >= 'a' && ch <= 'z')
++			byte = ch - 'a' + 1;
++		else if (ch == '[')
++			byte = 0x1b;
++		else if (ch == '\\')
++			byte = 0x1c;
++		else if (ch == ']')
++			byte = 0x1d;
++		else if (ch == '^')
++			byte = 0x1e;
++		else if (ch == '_')
++			byte = 0x1f;
++		else if (ch == ' ')
++			byte = 0;
++		if (byte < 0)
++			return (0);
++		return (key->kind == OV_KEY_CTRL && key->code == byte);
++	}
++	if ((prefix[0] == 'M' || prefix[0] == 'm') && prefix[1] == '-') {
++		cp = ov_first_cp(prefix + 2);
++		return (key->kind == OV_KEY_ALT && key->cp == cp);
++	}
++	if (strcasecmp(prefix, "Space") == 0) {
++		return (key->kind == OV_KEY_CHAR && key->cp == ' ');
++	}
++	cp = ov_first_cp(prefix);
++	if (cp >= 0x20 && key->kind == OV_KEY_CHAR && key->cp == cp)
++		return (1);
++	if (cp < 0x20 && key->kind == OV_KEY_CTRL && key->code == (int)cp)
++		return (1);
++	return (0);
++}
++
++/* -------------------------------------------------------------- subprocess */
++
++static void
++ov_write_all(int fd, const char *data, size_t len)
++{
++	ssize_t	n;
++
++	while (len > 0) {
++		n = write(fd, data, len);
++		if (n > 0) {
++			data += n;
++			len -= (size_t)n;
++			continue;
++		}
++		if (n < 0 && errno == EINTR)
++			continue;
++		break;
++	}
++}
++
++static int
++ov_run_argv(OvApp *app, char *const argv[], int timeout_ms,
++    OvCmdResult *res)
++{
++	int		 pfd[2], status = -1, st, eof = 0, timedout = 0;
++	pid_t		 pid;
++	OvBuf		 out;
++	double		 deadline;
++	char		 buf[4096];
++	ssize_t		 n;
++	struct pollfd	 p;
++
++	memset(res, 0, sizeof *res);
++	if (pipe(pfd) != 0)
++		return (-1);
++	pid = fork();
++	if (pid < 0) {
++		close(pfd[0]);
++		close(pfd[1]);
++		return (-1);
++	}
++	if (pid == 0) {
++		int devnull = open("/dev/null", O_RDWR);
++
++		close(pfd[0]);
++		if (devnull >= 0) {
++			dup2(devnull, STDIN_FILENO);
++			dup2(devnull, STDERR_FILENO);
++			if (devnull != STDIN_FILENO && devnull != STDERR_FILENO)
++				close(devnull);
++		}
++		dup2(pfd[1], STDOUT_FILENO);
++		if (pfd[1] != STDOUT_FILENO)
++			close(pfd[1]);
++		execv(app->self_path, argv);
++		_exit(127);
++	}
++	close(pfd[1]);
++	ov_buf_init(&out);
++	deadline = ov_now() + (double)timeout_ms / 1000.0;
++	while (!eof) {
++		double rem = deadline - ov_now();
++
++		if (rem <= 0) {
++			timedout = 1;
++			break;
++		}
++		p.fd = pfd[0];
++		p.events = POLLIN;
++		p.revents = 0;
++		n = poll(&p, 1, (int)(rem * 1000.0) + 1);
++		if (n < 0) {
++			if (errno == EINTR)
++				continue;
++			break;
++		}
++		if (n == 0) {
++			timedout = 1;
++			break;
++		}
++		n = read(pfd[0], buf, sizeof buf);
++		if (n > 0) {
++			ov_buf_append(&out, buf, (size_t)n);
++			continue;
++		}
++		if (n == 0) {
++			eof = 1;
++			break;
++		}
++		if (errno == EINTR || errno == EAGAIN)
++			continue;
++		break;
++	}
++	close(pfd[0]);
++	if (timedout)
++		kill(pid, SIGKILL);
++	do {
++		n = waitpid(pid, &st, 0);
++	} while (n < 0 && errno == EINTR);
++	if (timedout || n < 0)
++		status = -1;
++	else if (WIFEXITED(st))
++		status = WEXITSTATUS(st);
++	else if (WIFSIGNALED(st))
++		status = 128 + WTERMSIG(st);
++	else
++		status = -1;
++	res->out = out.data;
++	res->len = out.len;
++	res->status = status;
++	return (0);
++}
++
++static int
++ov_pane_cmp(const void *a, const void *b)
++{
++	const OvPane	*pa = a, *pb = b;
++	int		 c;
++
++	c = ov_id_number(pa->session_id) - ov_id_number(pb->session_id);
++	if (c != 0)
++		return (c);
++	c = ov_parse_int_str(pa->window_index, 0) -
++	    ov_parse_int_str(pb->window_index, 0);
++	if (c != 0)
++		return (c);
++	c = ov_parse_int_str(pa->pane_index, 0) -
++	    ov_parse_int_str(pb->pane_index, 0);
++	if (c != 0)
++		return (c);
++	return (ov_id_number(pa->pane_id) - ov_id_number(pb->pane_id));
++}
++
++static int
++ov_list_panes(OvApp *app, OvPane **out, int *nout)
++{
++	OvCmdResult	 res;
++	char		*argv[] = {
++		app->self_path, "list-panes", "-a", "-F",
++		OV_LIST_FORMAT, NULL
++	};
++	OvPane		*list = NULL;
++	int		 n = 0, cap = 0;
++	const char	*s, *e, *nl;
++	char		*f[16], *p;
++	int		 nf, i;
++	size_t		 len;
++	OvPane		 pane;
++
++	*out = NULL;
++	*nout = 0;
++	if (ov_run_argv(app, argv, 2000, &res) != 0)
++		return (-1);
++	if (res.status != 0) {
++		free(res.out);
++		return (-1);
++	}
++	s = res.out;
++	if (s == NULL)
++		s = "";
++	len = res.len;
++	while ((size_t)(s - res.out) < len) {
++		nl = memchr(s, '\n', len - (size_t)(s - res.out));
++		e = nl ? nl : res.out + len;
++		if (e > s) {
++			const char *q;
++			int blank = 1;
++
++			for (q = s; q < e; q++) {
++				if (*q != ' ' && *q != '\t' && *q != '\r') {
++					blank = 0;
++					break;
++				}
++			}
++			if (!blank) {
++				nf = 0;
++				p = (char *)s;
++				while (p <= e && nf < 16) {
++					char *sep = memchr(p, OV_SEP,
++					    (size_t)(e - p));
++
++					f[nf++] = p;
++					if (sep == NULL)
++						break;
++					p = sep + 1;
++				}
++				/* Locate field boundaries. */
++				nf = 0;
++				p = (char *)s;
++				while (nf < 16) {
++					char *sep = memchr(p, OV_SEP,
++					    (size_t)(e - p));
++
++					f[nf++] = p;
++					if (sep == NULL)
++						break;
++					p = sep + 1;
++				}
++				if (nf >= 16) {
++					char *ends[16];
++
++					for (i = 0; i < 16; i++) {
++						ends[i] = (i < 15) ? f[i + 1] - 1 : (char *)e;
++					}
++					memset(&pane, 0, sizeof pane);
++					ov_copy_field(pane.pane_id,
++					    sizeof pane.pane_id, f[0],
++					    (size_t)(ends[0] - f[0]));
++					ov_copy_field(pane.session_id,
++					    sizeof pane.session_id, f[1],
++					    (size_t)(ends[1] - f[1]));
++					ov_copy_field(pane.session_name,
++					    sizeof pane.session_name, f[2],
++					    (size_t)(ends[2] - f[2]));
++					ov_copy_field(pane.window_id,
++					    sizeof pane.window_id, f[3],
++					    (size_t)(ends[3] - f[3]));
++					ov_copy_field(pane.window_index,
++					    sizeof pane.window_index, f[4],
++					    (size_t)(ends[4] - f[4]));
++					ov_copy_field(pane.window_name,
++					    sizeof pane.window_name, f[5],
++					    (size_t)(ends[5] - f[5]));
++					pane.window_active =
++					    (f[6] < ends[6] && *f[6] == '1');
++					pane.window_zoomed =
++					    (f[7] < ends[7] && *f[7] == '1');
++					ov_copy_field(pane.pane_index,
++					    sizeof pane.pane_index, f[8],
++					    (size_t)(ends[8] - f[8]));
++					pane.pane_active =
++					    (f[9] < ends[9] && *f[9] == '1');
++					{
++						char tmp[32];
++						size_t l;
++
++						l = (size_t)(ends[10] - f[10]);
++						if (l >= sizeof tmp)
++							l = sizeof tmp - 1;
++						memcpy(tmp, f[10], l);
++						tmp[l] = '\0';
++						pane.width = ov_parse_int_str(tmp, 80);
++						l = (size_t)(ends[11] - f[11]);
++						if (l >= sizeof tmp)
++							l = sizeof tmp - 1;
++						memcpy(tmp, f[11], l);
++						tmp[l] = '\0';
++						pane.height = ov_parse_int_str(tmp, 24);
++					}
++					ov_copy_field(pane.command,
++					    sizeof pane.command, f[12],
++					    (size_t)(ends[12] - f[12]));
++					ov_copy_field(pane.path,
++					    sizeof pane.path, f[13],
++					    (size_t)(ends[13] - f[13]));
++					ov_copy_field(pane.title,
++					    sizeof pane.title, f[14],
++					    (size_t)(ends[14] - f[14]));
++					pane.pid = ov_parse_int_str(f[15], 0);
++					if (n == cap) {
++						cap = cap ? cap * 2 : 16;
++						list = realloc(list,
++						    (size_t)cap * sizeof *list);
++						if (list == NULL)
++							abort();
++					}
++					list[n++] = pane;
++				}
++			}
++		}
++		if (nl == NULL)
++			break;
++		s = nl + 1;
++	}
++	free(res.out);
++	if (n > 1)
++		qsort(list, (size_t)n, sizeof *list, ov_pane_cmp);
++	*out = list;
++	*nout = n;
++	return (0);
++}
++
++static char *
++ov_capture_pane(OvApp *app, const char *pane_id, size_t *lenp)
++{
++	OvCmdResult	res;
++	char		*argv[] = {
++		app->self_path, "capture-pane", "-p", "-e", "-N", "-t",
++		(char *)pane_id, NULL
++	};
++
++	*lenp = 0;
++	if (ov_run_argv(app, argv, 2000, &res) != 0)
++		return (NULL);
++	if (res.status != 0) {
++		free(res.out);
++		return (NULL);
++	}
++	*lenp = res.len;
++	return (res.out);
++}
++
++static int
++ov_jump_pane(OvApp *app, const OvPane *pane)
++{
++	OvCmdResult	res;
++	char		*argv[] = {
++		app->self_path, "switch-client", "-c", app->cfg.client,
++		"-t", (char *)pane->session_id, ";",
++		"select-window", "-t", (char *)pane->window_id, ";",
++		"select-pane", "-t", (char *)pane->pane_id, NULL
++	};
++	int		 ok;
++
++	if (app->cfg.client[0] == '\0')
++		return (0);
++	if (ov_run_argv(app, argv, 3000, &res) != 0)
++		return (0);
++	ok = (res.status == 0);
++	free(res.out);
++	return (ok);
++}
++
++static int
++ov_query_origin(OvApp *app, char *out, size_t outlen)
++{
++	OvCmdResult	res;
++	char		*argv[] = {
++		app->self_path, "list-clients", "-F",
++		"#{client_name}\x1f#{pane_id}", NULL
++	};
++	const char	*s, *e, *sep;
++	size_t		 name_len, pane_len;
++
++	out[0] = '\0';
++	if (app->cfg.client[0] == '\0')
++		return (0);
++	if (ov_run_argv(app, argv, 2000, &res) != 0)
++		return (0);
++	if (res.status == 0 && res.out != NULL) {
++		s = res.out;
++		while (*s != '\0') {
++			e = strchr(s, '\n');
++			if (e == NULL)
++				e = s + strlen(s);
++			sep = memchr(s, '\x1f', (size_t)(e - s));
++			if (sep != NULL) {
++				name_len = (size_t)(sep - s);
++				pane_len = (size_t)(e - (sep + 1));
++				if (name_len == strlen(app->cfg.client) &&
++				    memcmp(s, app->cfg.client, name_len) == 0 &&
++				    pane_len > 0) {
++					if (pane_len >= outlen)
++						pane_len = outlen - 1;
++					memcpy(out, sep + 1, pane_len);
++					out[pane_len] = '\0';
++					free(res.out);
++					return (1);
++				}
++			}
++			if (*e == '\0')
++				break;
++			s = e + 1;
++		}
++	}
++	free(res.out);
++	/* Fallback: active pane via display-message. */
++	{
++		char *argv2[] = {
++			app->self_path, "display-message", "-p", "-c",
++			app->cfg.client, "#{pane_id}", NULL
++		};
++		OvCmdResult	res2;
++		size_t		pane_len;
++
++		if (ov_run_argv(app, argv2, 2000, &res2) == 0 &&
++		    res2.status == 0 && res2.out != NULL) {
++			while (res2.len > 0 && (res2.out[res2.len - 1] == '\n' ||
++			    res2.out[res2.len - 1] == '\r' ||
++			    res2.out[res2.len - 1] == ' '))
++				res2.out[--res2.len] = '\0';
++			pane_len = strlen(res2.out);
++			if (pane_len > 0) {
++				if (pane_len >= outlen)
++					pane_len = outlen - 1;
++				memcpy(out, res2.out, pane_len);
++				out[pane_len] = '\0';
++				free(res2.out);
++				return (1);
++			}
++		}
++		free(res2.out);
++	}
++	return (0);
++}
++
++/* ------------------------------------------------------------- signatures */
++
++static void
++ov_strip_ansi(const char *raw, size_t len, OvBuf *plain)
++{
++	size_t	i = 0, j;
++
++	while (i < len) {
++		if (raw[i] == '\x1b' && i + 1 < len && raw[i + 1] == '[') {
++			j = i + 2;
++			while (j < len && ((raw[j] >= '0' && raw[j] <= '9') ||
++			    raw[j] == ';' || raw[j] == '?'))
++				j++;
++			while (j < len && raw[j] >= ' ' && raw[j] <= '/')
++				j++;
++			if (j < len && raw[j] >= '@' && raw[j] <= '~') {
++				i = j + 1;
++				continue;
++			}
++		}
++		ov_buf_putc(plain, raw[i]);
++		i++;
++	}
++}
++
++static OvHash
++ov_output_hash(const char *raw, size_t len)
++{
++	OvBuf	plain, norm;
++	OvHash	h = { 1469598103934665603ULL, 5381ULL };
++	size_t	i, start = 0, end;
++
++	ov_buf_init(&plain);
++	ov_buf_init(&norm);
++	ov_strip_ansi(raw, len, &plain);
++	for (i = 0; i <= plain.len; i++) {
++		if (i == plain.len || plain.data[i] == '\n') {
++			end = i;
++			while (end > start &&
++			    (plain.data[end - 1] == ' ' ||
++			    plain.data[end - 1] == '\t' ||
++			    plain.data[end - 1] == '\r'))
++				end--;
++			ov_buf_append(&norm, plain.data + start, end - start);
++			if (i < plain.len)
++				ov_buf_putc(&norm, '\n');
++			start = i + 1;
++		}
++	}
++	while (norm.len > 0 && norm.data[norm.len - 1] == '\n')
++		norm.len--;
++	if (norm.len > 0) {
++		for (i = 0; i < norm.len; i++) {
++			unsigned char b = (unsigned char)norm.data[i];
++
++			h.a ^= b;
++			h.a *= 1099511628211ULL;
++			h.b = ((h.b << 5) + h.b) ^ b;
++		}
++	}
++	ov_buf_free(&plain);
++	ov_buf_free(&norm);
++	return (h);
++}
++
++static int
++ov_hash_equal(const OvHash *a, const OvHash *b)
++{
++	return (a->a == b->a && a->b == b->b);
++}
++
++/* ------------------------------------------------------------------ layout */
++
++static void
++ov_layout_free(OvLayout *l)
++{
++	free(l->cards);
++	memset(l, 0, sizeof *l);
++}
++
++static void
++ov_col_metrics(int total, int cols, int *widths, int *xs)
++{
++	int	inner, base, rem, i, x = 0;
++
++	inner = total - OV_GAP_X * (cols - 1);
++	if (inner < 0)
++		inner = 0;
++	base = inner / cols;
++	rem = inner % cols;
++	for (i = 0; i < cols; i++) {
++		widths[i] = base + (i < rem ? 1 : 0);
++		xs[i] = x;
++		x += widths[i] + OV_GAP_X;
++	}
++}
++
++static void
++ov_row_metrics(int total, int rows, int *heights, int *ys)
++{
++	int	inner, base, rem, i, y = 0;
++
++	inner = total - OV_GAP_Y * (rows - 1);
++	if (inner < 0)
++		inner = 0;
++	base = inner / rows;
++	rem = inner % rows;
++	for (i = 0; i < rows; i++) {
++		heights[i] = base + (i < rem ? 1 : 0);
++		ys[i] = y;
++		y += heights[i] + OV_GAP_Y;
++	}
++}
++
++static void
++ov_build_cards(OvLayout *l, int width, int height, int cols, int rows)
++{
++	int	*widths, *xs, *heights, *ys;
++	int	 r, c, idx = 0;
++
++	widths = calloc((size_t)cols, sizeof *widths);
++	xs = calloc((size_t)cols, sizeof *xs);
++	heights = calloc((size_t)rows, sizeof *heights);
++	ys = calloc((size_t)rows, sizeof *ys);
++	if (widths == NULL || xs == NULL || heights == NULL || ys == NULL)
++		abort();
++	ov_col_metrics(width, cols, widths, xs);
++	ov_row_metrics(height, rows, heights, ys);
++	l->cols = cols;
++	l->rows = rows;
++	l->page_size = cols * rows;
++	l->ncards = cols * rows;
++	l->cards = calloc((size_t)l->ncards, sizeof *l->cards);
++	if (l->cards == NULL)
++		abort();
++	for (r = 0; r < rows; r++) {
++		for (c = 0; c < cols; c++) {
++			l->cards[idx].x = xs[c];
++			l->cards[idx].y = ys[r];
++			l->cards[idx].w = widths[c];
++			l->cards[idx].h = heights[r];
++			idx++;
++		}
++	}
++	free(widths);
++	free(xs);
++	free(heights);
++	free(ys);
++}
++
++static double
++ov_layout_score(int cols, int rows, int card_w, int card_h, int n)
++{
++	double	area, pixel_ratio, aspect_penalty, empty_slots;
++
++	area = (double)card_w * (double)card_h;
++	pixel_ratio = (double)card_w / (double)ov_max_int(1, card_h * 2);
++	aspect_penalty = exp(-0.35 * fabs(log(pixel_ratio / 1.55)));
++	empty_slots = (double)(cols * rows - n);
++	return (area * aspect_penalty / (1.0 + 0.06 * empty_slots));
++}
++
++static void
++ov_compute_layout(int width, int height, int n, int min_w, int min_h,
++    OvLayout *out)
++{
++	int	 max_cols, max_rows, cols, rows, card_w, card_h;
++	int	 best_cols = -1, best_rows = -1;
++	long long best_score = 0, best_negslots = 0, best_negrows = 0,
++		 best_negcols = 0;
++
++	memset(out, 0, sizeof *out);
++	if (width <= 0 || height <= 0) {
++		out->cols = 1;
++		out->rows = 1;
++		out->page_size = 1;
++		out->page_count = 1;
++		out->ncards = 1;
++		out->cards = calloc(1, sizeof *out->cards);
++		if (out->cards == NULL)
++			abort();
++		out->cards[0].x = 0;
++		out->cards[0].y = 0;
++		out->cards[0].w = ov_max_int(0, width);
++		out->cards[0].h = ov_max_int(0, height);
++		return;
++	}
++	if (n < 1)
++		n = 1;
++	if (min_w < 8)
++		min_w = 8;
++	if (min_h < 3)
++		min_h = 3;
++	max_cols = ov_max_int(1, (width + OV_GAP_X) / (min_w + OV_GAP_X));
++	max_rows = ov_max_int(1, height / min_h);
++	if (n <= max_cols * max_rows && width >= min_w && height >= min_h) {
++		for (cols = 1; cols <= ov_min_int(n, max_cols); cols++) {
++			for (rows = 1; rows <= ov_min_int(n, max_rows);
++			    rows++) {
++				int	inner_w, inner_h;
++				long long score, negslots, negrows, negcols;
++				int	better = 0;
++
++				if (cols * rows < n)
++					continue;
++				inner_w = width - OV_GAP_X * (cols - 1);
++				if (inner_w < 0)
++					inner_w = 0;
++				card_w = inner_w / cols;
++				inner_h = height - OV_GAP_Y * (rows - 1);
++				if (inner_h < 0)
++					inner_h = 0;
++				card_h = inner_h / rows;
++				if (card_w < min_w || card_h < min_h)
++					continue;
++				score = llround(ov_layout_score(cols, rows,
++				    card_w, card_h, n) * 1e6);
++				negslots = -(long long)(cols * rows);
++				negrows = -rows;
++				negcols = -cols;
++				if (best_cols < 0)
++					better = 1;
++				else if (score > best_score)
++					better = 1;
++				else if (score == best_score &&
++				    negslots > best_negslots)
++					better = 1;
++				else if (score == best_score &&
++				    negslots == best_negslots &&
++				    negrows > best_negrows)
++					better = 1;
++				else if (score == best_score &&
++				    negslots == best_negslots &&
++				    negrows == best_negrows &&
++				    negcols > best_negcols)
++					better = 1;
++				if (better) {
++					best_cols = cols;
++					best_rows = rows;
++					best_score = score;
++					best_negslots = negslots;
++					best_negrows = negrows;
++					best_negcols = negcols;
++				}
++			}
++		}
++		if (best_cols > 0) {
++			ov_build_cards(out, width, height, best_cols,
++			    best_rows);
++			out->page_count = 1;
++			return;
++		}
++	}
++	ov_build_cards(out, width, height, max_cols, max_rows);
++	out->page_count = (n + out->page_size - 1) / out->page_size;
++	if (out->page_count < 1)
++		out->page_count = 1;
++}
++
++/* --------------------------------------------------------------------- app */
++
++static int
++ov_pane_find(const OvPane *panes, int n, const char *id)
++{
++	int	i;
++
++	if (id == NULL || *id == '\0')
++		return (-1);
++	for (i = 0; i < n; i++) {
++		if (strcmp(panes[i].pane_id, id) == 0)
++			return (i);
++	}
++	return (-1);
++}
++
++static int
++ov_pane_pos(const OvApp *app, const char *id)
++{
++	return (ov_pane_find(app->panes, app->npanes, id));
++}
++
++static int
++ov_selected_index(const OvApp *app)
++{
++	int	idx;
++
++	if (app->npanes == 0)
++		return (0);
++	if (app->has_selected) {
++		idx = ov_pane_pos(app, app->selected_id);
++		if (idx >= 0)
++			return (idx);
++	}
++	return (0);
++}
++
++static const OvPane *
++ov_selected_pane(const OvApp *app)
++{
++	int	idx;
++
++	if (app->npanes == 0)
++		return (NULL);
++	idx = ov_selected_index(app);
++	if (idx < 0 || idx >= app->npanes)
++		return (NULL);
++	return (&app->panes[idx]);
++}
++
++static const OvPane *
++ov_peek_pane(const OvApp *app)
++{
++	const char	*id;
++	int		 idx;
++
++	if (app->npanes == 0)
++		return (NULL);
++	id = (app->peek_id[0] != '\0') ? app->peek_id :
++	    (app->has_selected ? app->selected_id : "");
++	idx = ov_pane_pos(app, id);
++	if (idx < 0)
++		return (NULL);
++	return (&app->panes[idx]);
++}
++
++static OvLayout *
++ov_app_layout(OvApp *app)
++{
++	int	aw, ah, n;
++	int	changed;
++
++	if (app->mode == OV_MODE_PEEK)
++		aw = app->cols, ah = ov_max_int(0, app->rows - 2);
++	else
++		aw = app->cols, ah = ov_max_int(0, app->rows - 2);
++	n = app->npanes;
++	changed = (!app->layout_valid || app->l_aw != aw ||
++	    app->l_ah != ah || app->l_n != n ||
++	    app->l_minw != app->cfg.min_card_w ||
++	    app->l_minh != app->cfg.min_card_h);
++	if (changed) {
++		ov_layout_free(&app->layout);
++		ov_compute_layout(aw, ah, n, app->cfg.min_card_w,
++		    app->cfg.min_card_h, &app->layout);
++		app->layout_valid = 1;
++		app->l_aw = aw;
++		app->l_ah = ah;
++		app->l_n = n;
++		app->l_minw = app->cfg.min_card_w;
++		app->l_minh = app->cfg.min_card_h;
++	}
++	return (&app->layout);
++}
++
++static int
++ov_page_start(const OvApp *app)
++{
++	OvLayout	*l = ov_app_layout((OvApp *)app);
++	int		 idx = ov_selected_index(app);
++
++	if (l->page_size <= 0)
++		return (0);
++	return ((idx / l->page_size) * l->page_size);
++}
++
++static int
++ov_active(const OvApp *app, const char *pane_id, double now)
++{
++	int	i;
++
++	for (i = 0; i < app->nentries; i++) {
++		if (strcmp(app->entries[i].pane_id, pane_id) == 0)
++			return (app->entries[i].active_until > now);
++	}
++	return (0);
++}
++
++static OvEntry *
++ov_entry_find(OvApp *app, const char *pane_id)
++{
++	int	i;
++
++	for (i = 0; i < app->nentries; i++) {
++		if (strcmp(app->entries[i].pane_id, pane_id) == 0)
++			return (&app->entries[i]);
++	}
++	return (NULL);
++}
++
++static OvEntry *
++ov_entry_get(OvApp *app, const char *pane_id, int create)
++{
++	OvEntry	*e = ov_entry_find(app, pane_id);
++
++	if (e != NULL || !create)
++		return (e);
++	if (app->nentries == app->cap_entries) {
++		app->cap_entries = app->cap_entries ? app->cap_entries * 2 : 16;
++		app->entries = realloc(app->entries,
++		    (size_t)app->cap_entries * sizeof *app->entries);
++		if (app->entries == NULL)
++			abort();
++	}
++	e = &app->entries[app->nentries++];
++	memset(e, 0, sizeof *e);
++	strlcpy(e->pane_id, pane_id, sizeof e->pane_id);
++	return (e);
++}
++
++static void
++ov_entry_remove(OvApp *app, const char *pane_id)
++{
++	int	i;
++
++	for (i = 0; i < app->nentries; i++) {
++		if (strcmp(app->entries[i].pane_id, pane_id) != 0)
++			continue;
++		if (app->entries[i].has_parsed)
++			ov_parsed_free(&app->entries[i].parsed);
++		if (i + 1 < app->nentries) {
++			memmove(&app->entries[i], &app->entries[i + 1],
++			    (size_t)(app->nentries - i - 1) *
++			    sizeof *app->entries);
++		}
++		app->nentries--;
++		return;
++	}
++}
++
++static void
++ov_toast(OvApp *app, const char *text, int kind, double now)
++{
++	strlcpy(app->toast_text, text, sizeof app->toast_text);
++	app->toast_kind = kind;
++	app->toast_until = now + app->cfg.toast_duration;
++	app->dirty = 1;
++}
++
++static void
++ov_replace_panes(OvApp *app, OvPane *new_panes, int nnew)
++{
++	free(app->panes);
++	app->panes = new_panes;
++	app->npanes = nnew;
++	if (app->npanes > app->cap_panes)
++		app->cap_panes = app->npanes;
++}
++
++static int
++ov_app_poll(OvApp *app, double now)
++{
++	OvPane	*new_panes = NULL, *old_panes;
++	int	 nnew = 0, nold, i, changed = 0;
++	int	 added = 0, removed = 0;
++	int	 selected_removed = 0, peek_removed = 0;
++	int	 old_sel_idx = -1, old_peek_idx = -1;
++	char	 neighbor[OV_ID_LEN];
++	int	 have_neighbor = 0;
++
++	app->last_poll = now;
++	if (ov_list_panes(app, &new_panes, &nnew) != 0)
++		return (0);
++	old_panes = app->panes;
++	nold = app->npanes;
++	neighbor[0] = '\0';
++
++	if (!app->initialized) {
++		app->initialized = 1;
++		changed = 1;
++		ov_replace_panes(app, new_panes, nnew);
++		new_panes = NULL;
++		app->has_selected = 0;
++		if (app->npanes > 0) {
++			if (app->cfg.has_origin &&
++			    ov_pane_pos(app, app->cfg.origin_pane) >= 0) {
++				strlcpy(app->selected_id,
++				    app->cfg.origin_pane,
++				    sizeof app->selected_id);
++			} else
++				strlcpy(app->selected_id,
++				    app->panes[0].pane_id,
++				    sizeof app->selected_id);
++			app->has_selected = 1;
++		}
++		goto after_panes;
++	}
++
++	if (app->has_selected)
++		old_sel_idx = ov_pane_find(old_panes, nold,
++		    app->selected_id);
++	if (app->mode == OV_MODE_PEEK && app->peek_id[0] != '\0')
++		old_peek_idx = ov_pane_find(old_panes, nold,
++		    app->peek_id);
++	if (app->mode == OV_MODE_PEEK && app->peek_id[0] == '\0' &&
++	    app->has_selected)
++		old_peek_idx = old_sel_idx;
++
++	/* Removed / added counts. */
++	for (i = 0; i < nold; i++) {
++		if (ov_pane_find(new_panes, nnew,
++		    old_panes[i].pane_id) < 0)
++			removed++;
++	}
++	for (i = 0; i < nnew; i++) {
++		if (ov_pane_find(old_panes, nold,
++		    new_panes[i].pane_id) < 0)
++			added++;
++	}
++	if (app->has_selected && old_sel_idx >= 0 &&
++	    ov_pane_find(new_panes, nnew, app->selected_id) < 0)
++		selected_removed = 1;
++	if (app->mode == OV_MODE_PEEK && old_peek_idx >= 0 &&
++	    ov_pane_find(new_panes, nnew,
++	    old_panes[old_peek_idx].pane_id) < 0)
++		peek_removed = 1;
++
++	if (removed > 0) {
++		int	start = old_sel_idx >= 0 ? old_sel_idx : 0;
++
++		for (i = start; i < nold; i++) {
++			if (ov_pane_find(new_panes, nnew,
++			    old_panes[i].pane_id) >= 0) {
++				strlcpy(neighbor, old_panes[i].pane_id,
++				    sizeof neighbor);
++				have_neighbor = 1;
++				break;
++			}
++		}
++		if (!have_neighbor) {
++			for (i = nold - 1; i >= 0; i--) {
++				if (ov_pane_find(new_panes, nnew,
++				    old_panes[i].pane_id) >= 0) {
++					strlcpy(neighbor,
++					    old_panes[i].pane_id,
++					    sizeof neighbor);
++					have_neighbor = 1;
++					break;
++				}
++			}
++		}
++
++		if (selected_removed) {
++			app->has_selected = 0;
++			if (have_neighbor) {
++				strlcpy(app->selected_id, neighbor,
++				    sizeof app->selected_id);
++				app->has_selected = 1;
++			}
++		}
++		if (peek_removed || (selected_removed &&
++		    app->mode == OV_MODE_PEEK)) {
++			app->mode = OV_MODE_GRID;
++			app->peek_id[0] = '\0';
++			app->peek_scroll = 0;
++			ov_toast(app, OV_MSG_PEEK_CLOSED, C_TOAST_WARN, now);
++		} else if (selected_removed) {
++			ov_toast(app, OV_MSG_SEL_CLOSED, C_TOAST_WARN, now);
++		} else {
++			char msg[128];
++
++			snprintf(msg, sizeof msg,
++			    "%d 个终端已关闭 · 网格已自动重排", removed);
++			ov_toast(app, msg, C_TOAST_INFO, now);
++		}
++		changed = 1;
++	}
++
++	if (added > 0)
++		changed = 1;
++
++	/* Drop caches of removed/added panes. */
++	for (i = 0; i < nold; i++) {
++		if (ov_pane_find(new_panes, nnew,
++		    old_panes[i].pane_id) < 0)
++			ov_entry_remove(app, old_panes[i].pane_id);
++	}
++	for (i = 0; i < nnew; i++) {
++		if (ov_pane_find(old_panes, nold,
++		    new_panes[i].pane_id) < 0)
++			ov_entry_remove(app, new_panes[i].pane_id);
++	}
++
++	/* Replace panes and resolve selection/peek validity. */
++	ov_replace_panes(app, new_panes, nnew);
++	new_panes = NULL;
++	old_panes = NULL;
++	if (app->npanes == 0) {
++		app->has_selected = 0;
++		app->selected_id[0] = '\0';
++	} else if (!app->has_selected ||
++	    ov_pane_pos(app, app->selected_id) < 0) {
++		strlcpy(app->selected_id, app->panes[0].pane_id,
++		    sizeof app->selected_id);
++		app->has_selected = 1;
++	}
++	if (app->mode == OV_MODE_PEEK &&
++	    (app->peek_id[0] == '\0' ||
++	    ov_pane_pos(app, app->peek_id) < 0)) {
++		app->mode = OV_MODE_GRID;
++		app->peek_id[0] = '\0';
++		app->peek_scroll = 0;
++		ov_toast(app, OV_MSG_PEEK_CLOSED, C_TOAST_WARN, now);
++	}
++
++after_panes:
++	free(old_panes);
++
++	/* Capture only panes visible on the current page / peek. */
++	{
++		OvLayout	*l = ov_app_layout(app);
++		int		 start = 0, end = 0, idx;
++		const char	*peek = NULL;
++
++		if (app->mode == OV_MODE_PEEK) {
++			peek = app->peek_id[0] != '\0' ? app->peek_id :
++			    (app->has_selected ? app->selected_id : NULL);
++		} else if (app->npanes > 0 && l->page_size > 0) {
++			idx = ov_selected_index(app);
++			start = (idx / l->page_size) * l->page_size;
++			end = start + l->page_size;
++			if (end > app->npanes)
++				end = app->npanes;
++		}
++		for (i = 0; i < app->npanes; i++) {
++			OvPane	*p = &app->panes[i];
++			int	 visible;
++			char	*raw;
++			size_t	 rawlen;
++			OvHash	 h;
++			OvEntry	*e;
++
++			if (peek != NULL)
++				visible = (strcmp(p->pane_id, peek) == 0);
++			else
++				visible = (i >= start && i < end);
++			if (!visible)
++				continue;
++			raw = ov_capture_pane(app, p->pane_id, &rawlen);
++			if (raw == NULL)
++				continue;
++			h = ov_output_hash(raw, rawlen);
++			e = ov_entry_get(app, p->pane_id, 1);
++			if (e->has_hash && !ov_hash_equal(&e->hash, &h)) {
++				e->active_until = now + app->cfg.active_hold;
++				changed = 1;
++			}
++			e->has_hash = 1;
++			e->hash = h;
++			if (!e->has_key || !ov_hash_equal(&e->key_hash, &h) ||
++			    e->key_w != p->width || e->key_h != p->height) {
++				OvParsed np;
++
++				ov_parse_capture(raw, rawlen, p->width,
++				    p->height, &np);
++				if (e->has_parsed)
++					ov_parsed_free(&e->parsed);
++				e->parsed = np;
++				e->has_parsed = 1;
++				e->key_hash = h;
++				e->key_w = p->width;
++				e->key_h = p->height;
++				changed = 1;
++			}
++			free(raw);
++		}
++	}
++
++	for (i = 0; i < app->nentries; i++) {
++		if (app->entries[i].active_until > 0 &&
++		    app->entries[i].active_until <= now) {
++			app->entries[i].active_until = 0;
++			changed = 1;
++		}
++	}
++	if (changed)
++		app->dirty = 1;
++	return (changed);
++}
++
++/* ---------------------------------------------------------------- actions */
++
++static void
++ov_quit(OvApp *app)
++{
++	app->running = 0;
++}
++
++static void
++ov_page_move(OvApp *app, int direction)
++{
++	OvLayout	*l;
++	int		 n, cur_idx, cur_start, pos, new_pos, i, count;
++	int		*starts;
++	int		 selected_slot = -1;
++
++	if (app->npanes == 0 || app->mode == OV_MODE_PEEK)
++		return;
++	l = ov_app_layout(app);
++	if (l->page_size <= 0)
++		return;
++	n = app->npanes;
++	cur_idx = ov_selected_index(app);
++	cur_start = (cur_idx / l->page_size) * l->page_size;
++	starts = calloc((size_t)n, sizeof *starts);
++	if (starts == NULL)
++		abort();
++	count = 0;
++	for (i = 0; i < n; i += l->page_size) {
++		starts[count++] = i;
++		if (i == cur_start)
++			selected_slot = count - 1;
++	}
++	if (selected_slot < 0) {
++		free(starts);
++		return;
++	}
++	pos = selected_slot;
++	new_pos = pos + direction;
++	if (new_pos < 0)
++		new_pos = 0;
++	if (new_pos >= count)
++		new_pos = count - 1;
++	if (new_pos != pos) {
++		strlcpy(app->selected_id,
++		    app->panes[starts[new_pos]].pane_id,
++		    sizeof app->selected_id);
++		app->has_selected = 1;
++		app->dirty = 1;
++		app->last_poll = -1e300;
++	}
++	free(starts);
++}
++
++static void
++ov_scroll_peek(OvApp *app, int delta)
++{
++	const OvPane	*pane = ov_peek_pane(app);
++	int		 inner_w, max_scroll, ns;
++
++	if (pane == NULL)
++		return;
++	inner_w = ov_max_int(1, app->cols - 2);
++	max_scroll = ov_max_int(0, pane->width - inner_w);
++	ns = app->peek_scroll + delta;
++	if (ns < 0)
++		ns = 0;
++	if (ns > max_scroll)
++		ns = max_scroll;
++	if (ns != app->peek_scroll) {
++		app->peek_scroll = ns;
++		app->dirty = 1;
++	}
++}
++
++static void
++ov_toggle_peek(OvApp *app)
++{
++	const OvPane	*pane;
++
++	if (app->npanes == 0)
++		return;
++	if (app->mode == OV_MODE_GRID) {
++		pane = ov_selected_pane(app);
++		if (pane == NULL)
++			return;
++		app->mode = OV_MODE_PEEK;
++		strlcpy(app->peek_id, pane->pane_id, sizeof app->peek_id);
++		app->peek_scroll = 0;
++		app->dirty = 1;
++	} else {
++		app->mode = OV_MODE_GRID;
++		app->peek_id[0] = '\0';
++		app->peek_scroll = 0;
++		app->dirty = 1;
++	}
++}
++
++static void
++ov_jump_pane_action(OvApp *app, const OvPane *pane, double now)
++{
++	int	ok;
++
++	ok = ov_jump_pane(app, pane);
++	if (ok) {
++		app->running = 0;
++	} else {
++		ov_toast(app, OV_MSG_JUMP_FAILED, C_TOAST_WARN, now);
++		app->last_poll = -1e300;
++	}
++}
++
++static void
++ov_jump_selected(OvApp *app, double now)
++{
++	const OvPane	*pane;
++
++	if (app->mode == OV_MODE_PEEK)
++		pane = ov_peek_pane(app);
++	else
++		pane = ov_selected_pane(app);
++	if (pane != NULL)
++		ov_jump_pane_action(app, pane, now);
++}
++
++static void
++ov_jump_number(OvApp *app, int number, double now)
++{
++	int		 start = ov_page_start(app);
++	int		 idx = start + number - 1;
++
++	if (idx >= 0 && idx < app->npanes) {
++		strlcpy(app->selected_id, app->panes[idx].pane_id,
++		    sizeof app->selected_id);
++		app->has_selected = 1;
++		ov_jump_pane_action(app, &app->panes[idx], now);
++	}
++}
++
++static int
++ov_is_toggle_char(const OvApp *app, const OvKey *key)
++{
++	return (key->kind == OV_KEY_CHAR &&
++	    key->cp == app->cfg.toggle_cp);
++}
++
++static void
++ov_on_mouse(OvApp *app, const OvKey *key, double now)
++{
++	int		b = key->mouse_b, idx, new_idx, slot, start;
++	OvLayout	*l;
++	const OvPane	*pane;
++
++	if (b & 64) {
++		if (app->mode != OV_MODE_GRID || app->npanes == 0)
++			return;
++		idx = ov_selected_index(app);
++		new_idx = idx + (b == 64 ? -1 : 1);
++		if (new_idx < 0)
++			new_idx = 0;
++		if (new_idx >= app->npanes)
++			new_idx = app->npanes - 1;
++		if (new_idx != idx) {
++			strlcpy(app->selected_id,
++			    app->panes[new_idx].pane_id,
++			    sizeof app->selected_id);
++			app->has_selected = 1;
++			app->dirty = 1;
++		}
++		return;
++	}
++	if (!key->mouse_press || b != 0)
++		return;
++	if (app->mode != OV_MODE_GRID)
++		return;
++	l = ov_app_layout(app);
++	slot = -1;
++	for (idx = 0; idx < l->ncards; idx++) {
++		OvRect *r = &l->cards[idx];
++
++		if (key->mouse_x >= r->x &&
++		    key->mouse_x < r->x + r->w &&
++		    key->mouse_y - 1 >= r->y &&
++		    key->mouse_y - 1 < r->y + r->h) {
++			slot = idx;
++			break;
++		}
++	}
++	if (slot < 0)
++		return;
++	start = ov_page_start(app);
++	idx = start + slot;
++	if (idx < 0 || idx >= app->npanes)
++		return;
++	pane = &app->panes[idx];
++	if (app->last_click_id[0] != '\0' &&
++	    strcmp(app->last_click_id, pane->pane_id) == 0 &&
++	    now - app->last_click_time <= 0.45) {
++		strlcpy(app->selected_id, pane->pane_id,
++		    sizeof app->selected_id);
++		app->has_selected = 1;
++		app->last_click_id[0] = '\0';
++		ov_jump_pane_action(app, pane, now);
++	} else {
++		strlcpy(app->selected_id, pane->pane_id,
++		    sizeof app->selected_id);
++		app->has_selected = 1;
++		strlcpy(app->last_click_id, pane->pane_id,
++		    sizeof app->last_click_id);
++		app->last_click_time = now;
++		app->dirty = 1;
++	}
++}
++
++static void
++ov_on_char(OvApp *app, uint32_t cp, double now)
++{
++	if (cp == 'q') {
++		ov_quit(app);
++		return;
++	}
++	if (cp == ' ') {
++		ov_toggle_peek(app);
++		return;
++	}
++	if (app->mode == OV_MODE_PEEK) {
++		if (cp == 'h' || cp == '[' || cp == 'p')
++			ov_scroll_peek(app, -8);
++		else if (cp == 'l' || cp == ']' || cp == 'n')
++			ov_scroll_peek(app, 8);
++		return;
++	}
++	if (cp == '[') {
++		ov_page_move(app, -1);
++		return;
++	}
++	if (cp == ']') {
++		ov_page_move(app, 1);
++		return;
++	}
++	if (cp >= '1' && cp <= '9') {
++		ov_jump_number(app, (int)(cp - '0'), now);
++		return;
++	}
++}
++
++static void
++ov_on_named(OvApp *app, int named, double now)
++{
++	int		 idx, n, new_idx, cols, old_page, new_page;
++	OvLayout	*l;
++
++	if (named == OV_ESC) {
++		if (app->mode == OV_MODE_PEEK) {
++			app->mode = OV_MODE_GRID;
++			app->peek_scroll = 0;
++			app->dirty = 1;
++		} else
++			ov_quit(app);
++		return;
++	}
++	if (named == OV_ENTER) {
++		ov_jump_selected(app, now);
++		return;
++	}
++	if (named == OV_SPACE) {
++		ov_toggle_peek(app);
++		return;
++	}
++	if (app->mode == OV_MODE_PEEK) {
++		if (named == OV_LEFT)
++			ov_scroll_peek(app, -8);
++		else if (named == OV_RIGHT)
++			ov_scroll_peek(app, 8);
++		else if (named == OV_HOME) {
++			app->peek_scroll = 0;
++			app->dirty = 1;
++		} else if (named == OV_END) {
++			app->peek_scroll = 1000000000;
++			app->dirty = 1;
++		}
++		return;
++	}
++	idx = ov_selected_index(app);
++	n = app->npanes;
++	if (n == 0)
++		return;
++	l = ov_app_layout(app);
++	cols = l->cols > 0 ? l->cols : 1;
++	new_idx = idx;
++	switch (named) {
++	case OV_LEFT:
++		new_idx = ov_max_int(0, idx - 1);
++		break;
++	case OV_RIGHT:
++		new_idx = ov_min_int(n - 1, idx + 1);
++		break;
++	case OV_UP:
++		new_idx = ov_max_int(0, idx - cols);
++		break;
++	case OV_DOWN:
++		new_idx = ov_min_int(n - 1, idx + cols);
++		break;
++	case OV_HOME:
++		new_idx = 0;
++		break;
++	case OV_END:
++		new_idx = n - 1;
++		break;
++	case OV_TAB:
++		new_idx = (idx + 1) % n;
++		break;
++	case OV_BACKTAB:
++		new_idx = (idx - 1 + n) % n;
++		break;
++	case OV_PGDN:
++		ov_page_move(app, 1);
++		return;
++	case OV_PGUP:
++		ov_page_move(app, -1);
++		return;
++	default:
++		return;
++	}
++	if (new_idx != idx) {
++		if (l->page_size <= 0)
++			return;
++		old_page = (idx / l->page_size) * l->page_size;
++		new_page = (new_idx / l->page_size) * l->page_size;
++		strlcpy(app->selected_id, app->panes[new_idx].pane_id,
++		    sizeof app->selected_id);
++		app->has_selected = 1;
++		app->dirty = 1;
++		if (new_page != old_page)
++			app->last_poll = -1e300;
++	}
++}
++
++static void
++ov_on_key(OvApp *app, const OvKey *key, double now)
++{
++	if (!app->running)
++		return;
++	if (key->kind == OV_KEY_MOUSE) {
++		ov_on_mouse(app, key, now);
++		return;
++	}
++	if (app->chord_pending) {
++		if (now > app->chord_until)
++			app->chord_pending = 0;
++		else {
++			app->chord_pending = 0;
++			if (ov_is_toggle_char(app, key)) {
++				ov_quit(app);
++				return;
++			}
++		}
++	}
++	if (ov_key_is_prefix(app->cfg.prefix, key)) {
++		app->chord_pending = 1;
++		app->chord_until = now + 1.5;
++		return;
++	}
++	if (key->kind == OV_KEY_ALT) {
++		if (app->cfg.alt_cp >= 0 &&
++		    key->cp == (uint32_t)app->cfg.alt_cp)
++			ov_quit(app);
++		return;
++	}
++	if (key->kind == OV_KEY_CTRL) {
++		if (key->code == 3 || key->code == 4)
++			ov_quit(app);
++		return;
++	}
++	if (key->kind == OV_KEY_CHAR) {
++		ov_on_char(app, key->cp, now);
++		return;
++	}
++	if (key->kind == OV_KEY_NAMED)
++		ov_on_named(app, key->named, now);
++}
++
++/* ---------------------------------------------------------------- drawing */
++
++static void
++ov_blit_pane(OvCanvas *canvas, int x, int y, int w, int h,
++    const OvParsed *parsed, int scroll_x, int32_t base_bg, int32_t default_fg)
++{
++	int		 start_row, i, src_col, j;
++	const OvPCell	*row, *cell;
++	int		 dy, src, cw, rel, dx;
++	int32_t		 fg, bg;
++
++	if (parsed == NULL || parsed->cells == NULL || w <= 0 || h <= 0)
++		return;
++	start_row = parsed->height - h;
++	if (start_row < 0)
++		start_row = 0;
++	for (i = 0; i < h; i++) {
++		if (start_row + i >= parsed->height)
++			break;
++		dy = y + i;
++		if (dy < 0 || dy >= canvas->rows)
++			continue;
++		row = parsed->cells + (size_t)(start_row + i) * parsed->width;
++		src_col = 0;
++		for (j = 0; j < parsed->width; j++) {
++			cell = &row[j];
++			if (cell->width == 0)
++				continue;
++			cw = cell->width;
++			src = src_col;
++			src_col += cw;
++			if (src < scroll_x)
++				continue;
++			rel = src - scroll_x;
++			if (rel < 0 || rel + cw > w)
++				continue;
++			dx = x + rel;
++			if (dx >= canvas->cols)
++				break;
++			fg = cell->fg != OV_COLOR_NONE ? cell->fg : default_fg;
++			bg = cell->bg != OV_COLOR_NONE ? cell->bg : base_bg;
++			ov_canvas_put(canvas, dx, dy, cell->ch, fg, bg,
++			    cell->attrs);
++		}
++	}
++}
++
++static void
++ov_center_message(OvCanvas *canvas, int y0, int y1, const char *text,
++    int32_t fg, int32_t bg)
++{
++	int	row = y0 + ov_max_int(0, (y1 - y0 - 1) / 2);
++	char	shown[512];
++	int	x;
++
++	if (row >= canvas->rows)
++		row = canvas->rows - 1;
++	ov_truncate(text, ov_max_int(1, canvas->cols), shown,
++	    sizeof shown);
++	x = ov_max_int(0, (canvas->cols - ov_text_width(shown)) / 2);
++	ov_canvas_text(canvas, x, row, shown, fg, bg, 0, -1);
++}
++
++static void
++ov_draw_card(OvCanvas *canvas, OvRect r, const OvPane *pane, int rank,
++    int selected, int active, const OvParsed *parsed)
++{
++	int		x = r.x, y = r.y, w = r.w, h = r.h;
++	int32_t		border, title_bg, title_fg, meta_fg;
++	int		title_attrs;
++	const char	*tl, *tr, *bl, *br, *hz, *vt;
++	char		buf[1024], tmp[512];
++	int		inner_right, tx, tx2, rx, left_limit, right_start;
++	int		yy, cx, cy, cw, chh, by, bx;
++	char		right_plain[64], loc[512];
++	int		right_w, avail, rem, loc_w;
++
++	if (w <= 0 || h <= 0)
++		return;
++	if (w < 4 || h < 2) {
++		ov_canvas_fill(canvas, x, y, w, h, " ", 0, C_CARD_BG, 0);
++		return;
++	}
++	if (selected) {
++		border = C_SEL_BORDER;
++		title_bg = C_SEL_TITLE_BG;
++		title_fg = C_SEL_TITLE_FG;
++		meta_fg = C_SEL_META;
++		tl = "╔"; tr = "╗"; bl = "╚"; br = "╝"; hz = "═";
++		vt = "║";
++		title_attrs = OV_A_BOLD;
++	} else if (active) {
++		border = C_ACTIVE_BORDER;
++		title_bg = C_ACTIVE_TITLE_BG;
++		title_fg = C_ACTIVE_TITLE_FG;
++		meta_fg = C_ACTIVE_TITLE_FG;
++		tl = "╭"; tr = "╮"; bl = "╰"; br = "╯"; hz = "─";
++		vt = "│";
++		title_attrs = OV_A_BOLD;
++	} else {
++		border = C_IDLE_BORDER;
++		title_bg = C_IDLE_TITLE_BG;
++		title_fg = C_IDLE_TITLE_FG;
++		meta_fg = C_IDLE_META;
++		tl = "╭"; tr = "╮"; bl = "╰"; br = "╯"; hz = "─";
++		vt = "│";
++		title_attrs = 0;
++	}
++
++	ov_canvas_fill(canvas, x, y, w, h, " ", 0, C_CARD_BG, 0);
++
++	ov_canvas_fill(canvas, x, y, w, 1, " ", 0, title_bg, 0);
++	ov_canvas_put(canvas, x, y, tl, border, title_bg, title_attrs);
++	ov_canvas_put(canvas, x + w - 1, y, tr, border, title_bg,
++	    title_attrs);
++	if (w > 2) {
++		ov_canvas_fill(canvas, x + 1, y, w - 2, 1, hz, border,
++		    title_bg, title_attrs);
++	}
++
++	inner_right = x + w - 2;
++	tx = x + 2;
++	snprintf(buf, sizeof buf, " %d ", rank);
++	tx = ov_canvas_text(canvas, tx, y, buf, title_fg, title_bg,
++	    OV_A_BOLD, ov_max_int(0, inner_right - tx));
++	if (tx < inner_right) {
++		const char *dot = active ? "●" : "○";
++
++		ov_canvas_put(canvas, tx, y, dot,
++		    active ? C_LIVE_GREEN : meta_fg, title_bg, OV_A_BOLD);
++		tx++;
++	}
++	if (tx < inner_right)
++		tx = ov_canvas_text(canvas, tx, y, " ", title_fg, title_bg, 0,
++		    -1);
++
++	snprintf(right_plain, sizeof right_plain, "%d×%d", pane->width,
++	    pane->height);
++	right_w = ov_text_width(right_plain) +
++	    (pane->window_zoomed ? ov_text_width(" Z ") : 0) + 1;
++	right_start = inner_right - right_w + 1;
++	left_limit = inner_right;
++	if (right_start > tx + 8) {
++		rx = inner_right - right_w + 1;
++		if (pane->window_zoomed) {
++			rx = ov_canvas_text(canvas, rx, y, " Z ",
++			    C_ZOOM_BADGE_FG, title_bg, OV_A_BOLD,
++			    inner_right - rx);
++		}
++		snprintf(buf, sizeof buf, "%s ", right_plain);
++		ov_canvas_text(canvas, rx, y, buf, meta_fg, title_bg, 0,
++		    ov_max_int(0, inner_right - rx));
++		left_limit = right_start - 1;
++	}
++	snprintf(loc, sizeof loc, "%s:%s.%s", pane->session_name,
++	    pane->window_index, pane->pane_index);
++	avail = left_limit - tx;
++	loc_w = ov_text_width(loc);
++	if (avail > 0) {
++		if (avail >= loc_w) {
++			tx2 = ov_canvas_text(canvas, tx, y, loc, title_fg,
++			    title_bg, title_attrs, avail);
++			rem = left_limit - tx2;
++			if (rem >= 7 && pane->command[0] != '\0') {
++				ov_truncate(pane->command, rem - 3, tmp,
++				    sizeof tmp);
++				snprintf(buf, sizeof buf, " · %s", tmp);
++				ov_canvas_text(canvas, tx2, y, buf, title_fg,
++				    title_bg, 0, rem);
++			}
++		} else {
++			ov_truncate(loc, avail, tmp, sizeof tmp);
++			ov_canvas_text(canvas, tx, y, tmp, title_fg,
++			    title_bg, title_attrs, avail);
++		}
++	}
++
++	for (yy = y + 1; yy < y + h - 1; yy++) {
++		ov_canvas_put(canvas, x, yy, vt, border, C_CARD_BG,
++		    selected ? title_attrs : 0);
++		ov_canvas_put(canvas, x + w - 1, yy, vt, border, C_CARD_BG,
++		    selected ? title_attrs : 0);
++	}
++
++	cx = x + 1;
++	cy = y + 1;
++	cw = w - 2;
++	chh = h - 2;
++	if (cw > 0 && chh > 0) {
++		if (parsed != NULL) {
++			ov_blit_pane(canvas, cx, cy, cw, chh, parsed, 0,
++			    C_CARD_BG, C_CARD_TEXT);
++		} else {
++			int	px, py;
++
++			ov_truncate(OV_MSG_WAIT_OUTPUT, cw, tmp,
++			    sizeof tmp);
++			px = cx + ov_max_int(0,
++			    (cw - ov_text_width(tmp)) / 2);
++			py = cy + ov_max_int(0, (chh - 1) / 2);
++			ov_canvas_text(canvas, px, py, tmp,
++			    C_CARD_PLACEHOLDER, C_CARD_BG, 0, -1);
++		}
++	}
++
++	by = y + h - 1;
++	ov_canvas_put(canvas, x, by, bl, border, C_CARD_BG,
++	    selected ? title_attrs : 0);
++	ov_canvas_put(canvas, x + w - 1, by, br, border, C_CARD_BG,
++	    selected ? title_attrs : 0);
++	if (w > 2) {
++		ov_canvas_fill(canvas, x + 1, by, w - 2, 1, hz, border,
++		    C_CARD_BG, selected ? title_attrs : 0);
++	}
++	if (pane->window_zoomed && w >= 16) {
++		bx = x + w - 2 - ov_text_width(" ZOOM ");
++		if (bx > x + 1) {
++			ov_canvas_text(canvas, bx, by, " ZOOM ",
++			    C_ZOOM_BADGE_FG, C_CARD_BG, OV_A_BOLD, -1);
++		}
++	}
++}
++
++static void
++ov_draw_grid(OvApp *app, OvCanvas *canvas, double now, OvLayout *layout)
++{
++	int		idx, start, slot, pidx, n;
++	const OvPane	*pane;
++	OvRect		 r;
++	OvEntry		*e;
++
++	if (app->npanes == 0) {
++		ov_center_message(canvas, 1, app->rows - 1,
++		    OV_MSG_NO_PANES, C_CARD_PLACEHOLDER, C_BG);
++		return;
++	}
++	idx = ov_selected_index(app);
++	start = (idx / layout->page_size) * layout->page_size;
++	n = app->npanes;
++	for (slot = 0; slot < layout->page_size; slot++) {
++		pidx = start + slot;
++		if (pidx >= n)
++			break;
++		pane = &app->panes[pidx];
++		r = layout->cards[slot];
++		r.y += 1;
++		e = ov_entry_find(app, pane->pane_id);
++		ov_draw_card(canvas, r, pane, slot + 1,
++		    app->has_selected &&
++		    strcmp(pane->pane_id, app->selected_id) == 0,
++		    ov_active(app, pane->pane_id, now),
++		    (e != NULL && e->has_parsed) ? &e->parsed : NULL);
++	}
++}
++
++static void
++ov_draw_topbar(OvApp *app, OvCanvas *canvas, double now, OvLayout *layout)
++{
++	int		x, left_end, idx, n, page, pages, active = 0;
++	int		right_w, right_x, sx, sep_w, limit;
++	char		page_text[64], clock_text[32], buf[512];
++	time_t		t;
++	struct tm	tm;
++	int		sessions, windows, zooms, i, j;
++	int		unique;
++	int		stat_val[5];
++	const char	*stat_label[5];
++	int32_t		stat_fg[5];
++	int		nstats = 0;
++	const char	*sep = "  ·  ";
++
++	ov_canvas_fill(canvas, 0, 0, app->cols, 1, " ", 0, C_TOP_BG, 0);
++	x = 1;
++	x = ov_canvas_text(canvas, x, 0, "▦", C_ACCENT, C_TOP_BG,
++	    OV_A_BOLD, -1);
++	x = ov_canvas_text(canvas, x, 0, " 监控总览", C_TOP_FG, C_TOP_BG,
++	    OV_A_BOLD, -1);
++	left_end = x;
++
++	idx = ov_selected_index(app);
++	n = app->npanes;
++	page = n > 0 ? (idx / layout->page_size + 1) : 1;
++	pages = ov_max_int(1, layout->page_count);
++	snprintf(page_text, sizeof page_text, " 第 %d/%d 页 ", page, pages);
++	clock_text[0] = '\0';
++	if (app->cfg.show_clock && app->cols >= 70) {
++		t = time(NULL);
++		localtime_r(&t, &tm);
++		strftime(clock_text, sizeof clock_text, "%H:%M:%S ", &tm);
++	}
++	right_w = ov_text_width(page_text) + ov_text_width(clock_text);
++	right_x = app->cols - right_w - 1;
++	if (clock_text[0] != '\0') {
++		ov_canvas_text(canvas,
++		    right_x + ov_text_width(page_text) + 1, 0, clock_text,
++		    C_TOP_MUTED, C_TOP_BG, 0, -1);
++	}
++	{
++		int32_t pill_bg = pages > 1 ? C_PILL_ACTIVE_BG : C_PILL_BG;
++		int32_t pill_fg = pages > 1 ? C_PILL_ACTIVE_FG : C_PILL_FG;
++
++		ov_canvas_text(canvas,
++		    app->cols - ov_text_width(page_text) - 1, 0, page_text,
++		    pill_fg, pill_bg, OV_A_BOLD, -1);
++	}
++
++	if (n == 0)
++		return;
++
++	sessions = 0;
++	for (i = 0; i < n; i++) {
++		unique = 1;
++		for (j = 0; j < i; j++) {
++			if (strcmp(app->panes[i].session_id,
++			    app->panes[j].session_id) == 0) {
++				unique = 0;
++				break;
++			}
++		}
++		if (unique)
++			sessions++;
++	}
++	windows = 0;
++	for (i = 0; i < n; i++) {
++		unique = 1;
++		for (j = 0; j < i; j++) {
++			if (strcmp(app->panes[i].window_id,
++			    app->panes[j].window_id) == 0) {
++				unique = 0;
++				break;
++			}
++		}
++		if (unique)
++			windows++;
++	}
++	for (i = 0; i < app->nentries; i++) {
++		if (app->entries[i].active_until > now)
++			active++;
++	}
++	zooms = 0;
++	for (i = 0; i < n; i++) {
++		if (app->panes[i].window_zoomed)
++			zooms++;
++	}
++	stat_val[0] = sessions;
++	stat_label[0] = " 会话";
++	stat_fg[0] = C_ACCENT;
++	stat_val[1] = windows;
++	stat_label[1] = " 窗口";
++	stat_fg[1] = C_ACCENT;
++	stat_val[2] = n;
++	stat_label[2] = " 终端";
++	stat_fg[2] = C_ACCENT;
++	stat_val[3] = active;
++	stat_label[3] = " 活跃";
++	stat_fg[3] = active ? C_LIVE_GREEN : C_TOP_MUTED;
++	nstats = 4;
++	if (zooms > 0 && nstats < 5) {
++		stat_val[nstats] = zooms;
++		stat_label[nstats] = " 缩放";
++		stat_fg[nstats] = C_ZOOM_BADGE_FG;
++		nstats++;
++	}
++	limit = right_x - 1;
++	sx = left_end;
++	sep_w = ov_text_width(sep);
++	if (sx + sep_w < limit)
++		sx = ov_canvas_text(canvas, sx, 0, sep, C_TOP_SEP, C_TOP_BG,
++		    0, -1);
++	for (i = 0; i < nstats; i++) {
++		int	seg_w, next_w;
++
++		snprintf(buf, sizeof buf, "%d", stat_val[i]);
++		seg_w = ov_text_width(buf) + ov_text_width(stat_label[i]);
++		if (sx + seg_w > limit)
++			break;
++		sx = ov_canvas_text(canvas, sx, 0, buf, stat_fg[i],
++		    C_TOP_BG, OV_A_BOLD, -1);
++		sx = ov_canvas_text(canvas, sx, 0, stat_label[i],
++		    C_TOP_MUTED, C_TOP_BG, 0, -1);
++		if (i < nstats - 1) {
++			char nb[32];
++
++			snprintf(nb, sizeof nb, "%d", stat_val[i + 1]);
++			next_w = ov_text_width(nb) +
++			    ov_text_width(stat_label[i + 1]);
++			if (sx + sep_w + next_w <= limit)
++				sx = ov_canvas_text(canvas, sx, 0, sep,
++				    C_TOP_SEP, C_TOP_BG, 0, -1);
++			else
++				break;
++		}
++	}
++}
++
++static void
++ov_draw_footer(OvApp *app, OvCanvas *canvas, double now)
++{
++	int		y = app->rows - 1, x, limit, i, n;
++	char		buf[1024], tmp[512];
++	const char	*keys[8], *labels[8];
++	int32_t		bg, fg;
++
++	if (app->toast_text[0] != '\0' && now < app->toast_until) {
++		if (app->toast_kind == C_TOAST_WARN) {
++			bg = C_TOAST_BG;
++			fg = C_TOAST_FG;
++		} else {
++			bg = C_TOAST_INFO_BG;
++			fg = C_TOAST_INFO_FG;
++		}
++		ov_canvas_fill(canvas, 0, y, app->cols, 1, " ", 0, bg, 0);
++		snprintf(buf, sizeof buf, " ◆ %s", app->toast_text);
++		ov_truncate(buf, ov_max_int(1, app->cols), tmp,
++		    sizeof tmp);
++		ov_canvas_text(canvas, 0, y, tmp, fg, bg, OV_A_BOLD, -1);
++		return;
++	}
++	ov_canvas_fill(canvas, 0, y, app->cols, 1, " ", 0, C_FOOT_BG, 0);
++	if (app->mode == OV_MODE_PEEK) {
++		keys[0] = "←→"; labels[0] = "横向滚动";
++		keys[1] = "Space/Esc"; labels[1] = "返回网格";
++		keys[2] = "Enter"; labels[2] = "进入终端";
++		keys[3] = "q"; labels[3] = "退出";
++		n = 4;
++	} else {
++		keys[0] = "↑↓←→"; labels[0] = "选择";
++		keys[1] = "Space"; labels[1] = "窥视";
++		keys[2] = "Enter"; labels[2] = "进入";
++		keys[3] = "q"; labels[3] = "退出";
++		keys[4] = "PgUp/PgDn"; labels[4] = "翻页";
++		keys[5] = "1-9"; labels[5] = "直达";
++		snprintf(buf, sizeof buf, "%s %s", app->cfg.prefix,
++		    app->cfg.toggle_key);
++		keys[6] = buf; labels[6] = "开关";
++		n = 7;
++	}
++	x = 1;
++	limit = app->cols - 1;
++	for (i = 0; i < n; i++) {
++		char	 chip[64], nextchip[64];
++		int	 chip_w, label_w, need, next_w, sep_w;
++
++		snprintf(chip, sizeof chip, " %s ", keys[i]);
++		chip_w = ov_text_width(chip);
++		label_w = ov_text_width(labels[i]);
++		need = chip_w + label_w;
++		if (x + need > limit)
++			break;
++		ov_canvas_text(canvas, x, y, chip, C_FOOT_KEY_FG,
++		    C_FOOT_KEY_BG, OV_A_BOLD, -1);
++		x += chip_w;
++		x = ov_canvas_text(canvas, x, y, labels[i], C_FOOT_FG,
++		    C_FOOT_BG, 0, -1);
++		if (i < n - 1) {
++			snprintf(nextchip, sizeof nextchip, " %s ",
++			    keys[i + 1]);
++			next_w = ov_text_width(nextchip) +
++			    ov_text_width(labels[i + 1]);
++			sep_w = ov_text_width(" · ");
++			if (x + sep_w + next_w <= limit)
++				x = ov_canvas_text(canvas, x, y, " · ",
++				    C_FOOT_SEP, C_FOOT_BG, 0, -1);
++			else
++				break;
++		}
++	}
++}
++
++static void
++ov_draw_peek(OvApp *app, OvCanvas *canvas, double now)
++{
++	const OvPane	*pane = ov_peek_pane(app);
++	int		 x = 0, y = 1, w = app->cols, h = app->rows - 2;
++	int		 inner_w, max_scroll, rank = 1, i, tx, yy;
++	int		 right_w, right_start, cx, cy, cw, chh, by;
++	int		 active;
++	char		 buf[1024], tmp[512], right_txt[256], label[1024];
++	const OvEntry	*e;
++
++	if (pane == NULL) {
++		app->mode = OV_MODE_GRID;
++		app->dirty = 1;
++		return;
++	}
++	if (w < 4 || h < 2)
++		return;
++	inner_w = w - 2;
++	max_scroll = ov_max_int(0, pane->width - inner_w);
++	if (app->peek_scroll > max_scroll)
++		app->peek_scroll = max_scroll;
++	if (app->peek_scroll < 0)
++		app->peek_scroll = 0;
++
++	ov_canvas_fill(canvas, x, y, w, h, " ", 0, C_CARD_BG, 0);
++
++	ov_canvas_fill(canvas, x, y, w, 1, " ", 0, C_SEL_TITLE_BG, 0);
++	ov_canvas_put(canvas, x, y, "╔", C_SEL_BORDER, C_SEL_TITLE_BG,
++	    OV_A_BOLD);
++	ov_canvas_put(canvas, x + w - 1, y, "╗", C_SEL_BORDER,
++	    C_SEL_TITLE_BG, OV_A_BOLD);
++	if (w > 2) {
++		ov_canvas_fill(canvas, x + 1, y, w - 2, 1, "═",
++		    C_SEL_BORDER, C_SEL_TITLE_BG, OV_A_BOLD);
++	}
++
++	active = ov_active(app, pane->pane_id, now);
++	for (i = 0; i < app->npanes; i++) {
++		if (strcmp(app->panes[i].pane_id, pane->pane_id) == 0) {
++			rank = i + 1;
++			break;
++		}
++	}
++	tx = x + 2;
++	snprintf(buf, sizeof buf, " 窥视 %d/%d ", rank, app->npanes);
++	tx = ov_canvas_text(canvas, tx, y, buf, C_SEL_TITLE_FG,
++	    C_SEL_TITLE_BG, OV_A_BOLD, -1);
++	ov_canvas_put(canvas, tx, y, active ? "●" : "○",
++	    active ? C_LIVE_GREEN : C_SEL_META, C_SEL_TITLE_BG, OV_A_BOLD);
++	tx++;
++	tx = ov_canvas_text(canvas, tx, y, " ", C_SEL_TITLE_FG,
++	    C_SEL_TITLE_BG, 0, -1);
++
++	if (pane->width > inner_w) {
++		int end = app->peek_scroll + inner_w;
++
++		if (end > pane->width)
++			end = pane->width;
++		snprintf(right_txt, sizeof right_txt,
++		    " ↔ %d-%d/%d %d×%d ", app->peek_scroll + 1, end,
++		    pane->width, pane->width, pane->height);
++	} else {
++		snprintf(right_txt, sizeof right_txt, " %d×%d ",
++		    pane->width, pane->height);
++	}
++	right_w = ov_text_width(right_txt);
++	right_start = x + w - 1 - right_w;
++	if (right_start < tx + 8) {
++		right_start = tx + 8;
++		ov_truncate(right_txt, ov_max_int(0, x + w - 1 - right_start),
++		    tmp, sizeof tmp);
++		strlcpy(right_txt, tmp, sizeof right_txt);
++	}
++	ov_canvas_text(canvas, right_start, y, right_txt, C_SEL_META,
++	    C_SEL_TITLE_BG, OV_A_BOLD,
++	    x + w - 1 - right_start);
++	snprintf(label, sizeof label, "%s:%s.%s · %s",
++	    pane->session_name, pane->window_index, pane->pane_index,
++	    pane->command);
++	if (pane->window_name[0] != '\0' &&
++	    strcmp(pane->window_name, pane->command) != 0) {
++		size_t	l = strlen(label);
++
++		snprintf(label + l, sizeof label - l, " · %s",
++		    pane->window_name);
++	}
++	if (right_start - 1 > tx) {
++		ov_truncate(label, right_start - tx - 1, tmp, sizeof tmp);
++		ov_canvas_text(canvas, tx, y, tmp, C_SEL_TITLE_FG,
++		    C_SEL_TITLE_BG, OV_A_BOLD, right_start - tx - 1);
++	}
++
++	for (yy = y + 1; yy < y + h - 1; yy++) {
++		ov_canvas_put(canvas, x, yy, "║", C_SEL_BORDER, C_CARD_BG,
++		    OV_A_BOLD);
++		ov_canvas_put(canvas, x + w - 1, yy, "║", C_SEL_BORDER,
++		    C_CARD_BG, OV_A_BOLD);
++	}
++
++	cx = x + 1;
++	cy = y + 1;
++	cw = inner_w;
++	chh = h - 2;
++	if (cw > 0 && chh > 0) {
++		e = ov_entry_find(app, pane->pane_id);
++		if (e != NULL && e->has_parsed) {
++			ov_blit_pane(canvas, cx, cy, cw, chh, &e->parsed,
++			    app->peek_scroll, C_CARD_BG, C_CARD_TEXT);
++		} else {
++			ov_truncate(OV_MSG_WAIT_OUTPUT, cw, tmp,
++			    sizeof tmp);
++			ov_canvas_text(canvas,
++			    cx + ov_max_int(0,
++			    (cw - ov_text_width(tmp)) / 2),
++			    cy + ov_max_int(0, (chh - 1) / 2), tmp,
++			    C_CARD_PLACEHOLDER, C_CARD_BG, 0, -1);
++		}
++	}
++
++	by = y + h - 1;
++	ov_canvas_put(canvas, x, by, "╚", C_SEL_BORDER, C_CARD_BG,
++	    OV_A_BOLD);
++	ov_canvas_put(canvas, x + w - 1, by, "╝", C_SEL_BORDER,
++	    C_CARD_BG, OV_A_BOLD);
++	if (w > 2) {
++		ov_canvas_fill(canvas, x + 1, by, w - 2, 1, "═",
++		    C_SEL_BORDER, C_CARD_BG, OV_A_BOLD);
++		snprintf(buf, sizeof buf, " %s ",
++		    pane->title[0] != '\0' ? pane->title : pane->path);
++		if (ov_text_width(buf) < w - 6) {
++			ov_canvas_text(canvas, x + 3, by, buf, C_SEL_META,
++			    C_CARD_BG, 0, -1);
++		}
++	}
++}
++
++static void
++ov_app_draw(OvApp *app, double now, OvCanvas *canvas)
++{
++	OvLayout	*l;
++	char		 buf[512];
++
++	if (app->cols < 12 || app->rows < 4) {
++		ov_truncate(OV_MSG_TOO_SMALL, ov_max_int(1, app->cols),
++		    buf, sizeof buf);
++		ov_canvas_text(canvas, 0, 0, buf, C_TOP_FG, C_BG, 0, -1);
++		return;
++	}
++	l = ov_app_layout(app);
++	ov_draw_topbar(app, canvas, now, l);
++	ov_draw_footer(app, canvas, now);
++	if (app->mode == OV_MODE_PEEK)
++		ov_draw_peek(app, canvas, now);
++	else
++		ov_draw_grid(app, canvas, now, l);
++}
++
++/* ---------------------------------------------------------------- terminal */
++
++static int
++ov_terminal_size(int fd, int *cols, int *rows)
++{
++	struct winsize	ws;
++	const char	*e;
++	int		 c, r;
++
++	if (ioctl(fd, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 &&
++	    ws.ws_row > 0) {
++		*cols = ws.ws_col;
++		*rows = ws.ws_row;
++		return (0);
++	}
++	c = 80;
++	r = 24;
++	e = getenv("COLUMNS");
++	if (e != NULL)
++		c = ov_parse_int_str(e, 80);
++	e = getenv("LINES");
++	if (e != NULL)
++		r = ov_parse_int_str(e, 24);
++	*cols = ov_max_int(10, c);
++	*rows = ov_max_int(4, r);
++	return (0);
++}
++
++static void
++ov_render_frame(OvApp *app, double now, OvRenderer *renderer, OvBuf *out)
++{
++	OvCanvas	canvas;
++
++	ov_canvas_init(&canvas, app->cols, app->rows, C_BG);
++	ov_app_draw(app, now, &canvas);
++	ov_buf_clear(out);
++	ov_renderer_render(renderer, &canvas, out);
++	ov_canvas_free(&canvas);
++	if (out->len > 0)
++		ov_write_all(STDOUT_FILENO, out->data, out->len);
++	app->dirty = 0;
++}
++
++static void
++ov_app_init(OvApp *app, const OvConfig *cfg, const char *self_path)
++{
++	memset(app, 0, sizeof *app);
++	app->cfg = *cfg;
++	strlcpy(app->self_path, self_path, sizeof app->self_path);
++	app->cols = 80;
++	app->rows = 24;
++	app->running = 1;
++	app->last_poll = -1e300;
++	app->selected_id[0] = '\0';
++	app->peek_id[0] = '\0';
++	app->last_click_id[0] = '\0';
++}
++
++static void
++ov_app_free(OvApp *app)
++{
++	int	i;
++
++	for (i = 0; i < app->nentries; i++) {
++		if (app->entries[i].has_parsed)
++			ov_parsed_free(&app->entries[i].parsed);
++	}
++	free(app->entries);
++	free(app->panes);
++	ov_layout_free(&app->layout);
++}
++
++static char *
++ov_self_path(char *argv0, char *buf, size_t buflen)
++{
++	ssize_t	 n;
++
++	n = readlink("/proc/self/exe", buf, buflen - 1);
++	if (n > 0) {
++		buf[n] = '\0';
++		return (buf);
++	}
++#ifdef __APPLE__
++	if (_NSGetExecutablePath(buf, &(uint32_t){ buflen }) == 0)
++		return (buf);
++#endif
++	if (argv0 != NULL && strchr(argv0, '/') != NULL) {
++		strlcpy(buf, argv0, buflen);
++		return (buf);
++	}
++	strlcpy(buf, "tmux", buflen);
++	return (buf);
++}
++
++int
++overview_tui_main(int argc, char **argv)
++{
++	OvConfig	 cfg;
++	OvApp		 app;
++	OvKeyDecoder	 dec;
++	OvRenderer	 renderer;
++	OvKeyVec	 keys = { NULL, 0, 0 };
++	OvBuf		 out;
++	struct termios	 old_term, raw;
++	int		 have_term = 0, i, fd = STDIN_FILENO;
++	int		 cols = 80, rows = 24;
++	char		 self[PATH_MAX];
++	double		 now, now2, dl, timeout, min_ev, tv;
++	fd_set		 rfds;
++	struct timeval	 tvp;
++
++	memset(&cfg, 0, sizeof cfg);
++	strlcpy(cfg.prefix, "C-b", sizeof cfg.prefix);
++	strlcpy(cfg.toggle_key, "g", sizeof cfg.toggle_key);
++	strlcpy(cfg.alt_key, "M-g", sizeof cfg.alt_key);
++	cfg.refresh_interval = 0.2;
++	cfg.active_hold = 1.5;
++	cfg.toast_duration = 2.8;
++	cfg.min_card_w = 26;
++	cfg.min_card_h = 7;
++	cfg.show_clock = 1;
++
++	for (i = 1; i < argc; i++) {
++		if (strcmp(argv[i], "--overview-tui") == 0)
++			continue;
++		if (strcmp(argv[i], "--no-clock") == 0) {
++			cfg.show_clock = 0;
++			continue;
++		}
++		if (i + 1 >= argc)
++			break;
++		if (strcmp(argv[i], "--client") == 0) {
++			strlcpy(cfg.client, argv[++i], sizeof cfg.client);
++		} else if (strcmp(argv[i], "--origin") == 0) {
++			strlcpy(cfg.origin_pane, argv[++i],
++			    sizeof cfg.origin_pane);
++			cfg.has_origin = cfg.origin_pane[0] != '\0';
++		} else if (strcmp(argv[i], "--prefix") == 0) {
++			strlcpy(cfg.prefix, argv[++i], sizeof cfg.prefix);
++		} else if (strcmp(argv[i], "--toggle") == 0) {
++			strlcpy(cfg.toggle_key, argv[++i],
++			    sizeof cfg.toggle_key);
++		} else if (strcmp(argv[i], "--alt") == 0) {
++			strlcpy(cfg.alt_key, argv[++i], sizeof cfg.alt_key);
++		} else if (strcmp(argv[i], "--refresh-ms") == 0) {
++			int ms = ov_parse_int_str(argv[++i], 200);
++
++			tv = (double)ms / 1000.0;
++			if (tv < 0.05)
++				tv = 0.05;
++			cfg.refresh_interval = tv;
++		} else if (strcmp(argv[i], "--active-ms") == 0) {
++			int ms = ov_parse_int_str(argv[++i], 1500);
++
++			tv = (double)ms / 1000.0;
++			if (tv < 0.2)
++				tv = 0.2;
++			cfg.active_hold = tv;
++		} else if (strcmp(argv[i], "--min-w") == 0) {
++			cfg.min_card_w = ov_max_int(12,
++			    ov_parse_int_str(argv[++i], 26));
++		} else if (strcmp(argv[i], "--min-h") == 0) {
++			cfg.min_card_h = ov_max_int(4,
++			    ov_parse_int_str(argv[++i], 7));
++		} else {
++			i++;
++		}
++	}
++	if (ov_is_disabled(cfg.toggle_key))
++		strlcpy(cfg.toggle_key, "g", sizeof cfg.toggle_key);
++	cfg.toggle_cp = ov_toggle_codepoint(cfg.toggle_key);
++	cfg.alt_cp = ov_alt_codepoint(cfg.alt_key);
++
++	ov_self_path(argv[0], self, sizeof self);
++	if (cfg.client[0] != '\0' && !cfg.has_origin) {
++		char origin[OV_ID_LEN];
++
++		/* Query after app exists (needs self_path). */
++		ov_app_init(&app, &cfg, self);
++		if (ov_query_origin(&app, origin, sizeof origin)) {
++			strlcpy(app.cfg.origin_pane, origin,
++			    sizeof app.cfg.origin_pane);
++			app.cfg.has_origin = 1;
++		}
++	} else
++		ov_app_init(&app, &cfg, self);
++
++	signal(SIGPIPE, SIG_IGN);
++	ov_keydec_init(&dec);
++	ov_renderer_init(&renderer);
++	ov_buf_init(&out);
++
++	if (isatty(fd)) {
++		if (tcgetattr(fd, &old_term) == 0) {
++			raw = old_term;
++			cfmakeraw(&raw);
++			if (tcsetattr(fd, TCSADRAIN, &raw) == 0)
++				have_term = 1;
++		}
++	}
++	ov_terminal_size(STDOUT_FILENO, &cols, &rows);
++	app.cols = cols;
++	app.rows = rows;
++	ov_write_all(STDOUT_FILENO, OV_INIT_SEQ, strlen(OV_INIT_SEQ));
++
++	now = ov_now();
++	ov_app_poll(&app, now);
++	ov_render_frame(&app, now, &renderer, &out);
++
++	while (app.running) {
++		now = ov_now();
++		ov_terminal_size(STDOUT_FILENO, &cols, &rows);
++		if (cols != app.cols || rows != app.rows) {
++			app.cols = cols;
++			app.rows = rows;
++			app.dirty = 1;
++		}
++		if (now - app.last_poll >= app.cfg.refresh_interval)
++			ov_app_poll(&app, now);
++		if (app.dirty)
++			ov_render_frame(&app, now, &renderer, &out);
++
++		min_ev = app.last_poll + app.cfg.refresh_interval;
++		dl = ov_keydec_deadline(&dec);
++		if (dl >= 0 && dl < min_ev)
++			min_ev = dl;
++		for (i = 0; i < app.nentries; i++) {
++			if (app.entries[i].active_until > now &&
++			    app.entries[i].active_until < min_ev)
++				min_ev = app.entries[i].active_until;
++		}
++		if (app.toast_text[0] != '\0' &&
++		    app.toast_until > now && app.toast_until < min_ev)
++			min_ev = app.toast_until;
++		timeout = min_ev - ov_now();
++		if (timeout < 0)
++			timeout = 0;
++		if (timeout > app.cfg.refresh_interval)
++			timeout = app.cfg.refresh_interval;
++		FD_ZERO(&rfds);
++		FD_SET(fd, &rfds);
++		tvp.tv_sec = (time_t)timeout;
++		tvp.tv_usec = (suseconds_t)((timeout -
++		    (double)tvp.tv_sec) * 1000000.0);
++		{
++			int r = select(fd + 1, &rfds, NULL, NULL, &tvp);
++
++			if (r < 0 && errno == EINTR)
++				continue;
++			if (r < 0)
++				break;
++		}
++		now2 = ov_now();
++		if (FD_ISSET(fd, &rfds)) {
++			unsigned char buf[4096];
++			ssize_t n = read(fd, buf, sizeof buf);
++
++			if (n == 0) {
++				ov_quit(&app);
++				break;
++			}
++			if (n < 0) {
++				if (errno == EINTR || errno == EAGAIN)
++					continue;
++				ov_quit(&app);
++				break;
++			}
++			ov_keyvec_clear(&keys);
++			ov_keydec_feed(&dec, buf, (size_t)n, now2, &keys);
++			for (i = 0; i < (int)keys.n; i++) {
++				ov_on_key(&app, &keys.items[i], now2);
++				if (!app.running)
++					break;
++			}
++		}
++		if (app.running) {
++			ov_keyvec_clear(&keys);
++			ov_keydec_tick(&dec, now2, &keys);
++			for (i = 0; i < (int)keys.n; i++) {
++				ov_on_key(&app, &keys.items[i], now2);
++				if (!app.running)
++					break;
++			}
++		}
++		if (app.running && (app.dirty ||
++		    now2 >= app.last_poll + app.cfg.refresh_interval)) {
++			if (now2 - app.last_poll >= app.cfg.refresh_interval) {
++				ov_app_poll(&app, now2);
++			}
++			if (app.dirty) {
++				ov_render_frame(&app, now2, &renderer, &out);
++			}
++		}
++	}
++
++	ov_write_all(STDOUT_FILENO, OV_CLEANUP_SEQ,
++	    strlen(OV_CLEANUP_SEQ));
++	if (have_term)
++		tcsetattr(fd, TCSADRAIN, &old_term);
++
++	ov_app_free(&app);
++	ov_keyvec_free(&keys);
++	ov_renderer_free(&renderer);
++	ov_buf_free(&out);
++	return (0);
++}
+diff --git a/overview.h b/overview.h
+new file mode 100644
+index 0000000..afb6b4a
+--- /dev/null
++++ b/overview.h
+@@ -0,0 +1,184 @@
++/* overview.h - native tmux overview overlay (zero-intrusion monitor). */
++
++#ifndef TMUX_OVERVIEW_H
++#define TMUX_OVERVIEW_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* SGR attributes. */
++#define OV_A_BOLD	0x01
++#define OV_A_DIM	0x02
++#define OV_A_ITALIC	0x04
++#define OV_A_UNDERLINE	0x08
++#define OV_A_BLINK	0x10
++#define OV_A_REVERSE	0x20
++#define OV_A_STRIKE	0x40
++
++#define OV_RGB(r, g, b) \
++	((int32_t)(((uint32_t)(r) << 16) | ((uint32_t)(g) << 8) | (uint32_t)(b)))
++#define OV_RGB_R(c)	((int)(((c) >> 16) & 0xff))
++#define OV_RGB_G(c)	((int)(((c) >> 8) & 0xff))
++#define OV_RGB_B(c)	((int)((c) & 0xff))
++#define OV_COLOR_NONE	(-1)
++
++/* Growable byte buffer. */
++typedef struct {
++	char	*data;
++	size_t	 len;
++	size_t	 cap;
++} OvBuf;
++
++void	 ov_buf_init(OvBuf *);
++void	 ov_buf_free(OvBuf *);
++void	 ov_buf_clear(OvBuf *);
++void	 ov_buf_append(OvBuf *, const void *, size_t);
++void	 ov_buf_puts(OvBuf *, const char *);
++void	 ov_buf_putc(OvBuf *, char);
++void	 ov_buf_printf(OvBuf *, const char *, ...);
++
++/* UTF-8, display width, truncation. */
++int	 ov_cp_width(uint32_t);
++int	 ov_text_width(const char *);
++size_t	 ov_utf8_decode(const unsigned char *, size_t, uint32_t *);
++int	 ov_utf8_encode(uint32_t, char *);
++void	 ov_truncate(const char *, int, char *, size_t);
++int32_t	 ov_palette_rgb(int);
++
++/* Parsed capture screen. */
++typedef struct {
++	char		 ch[32];
++	unsigned char	 width;		/* 1, 2 lead, 0 continuation */
++	int32_t		 fg;		/* OV_COLOR_NONE if default */
++	int32_t		 bg;
++	unsigned char	 attrs;
++} OvPCell;
++
++typedef struct {
++	OvPCell	*cells;
++	int	 rows;
++	int	 width;
++	int	 height;
++} OvParsed;
++
++void	 ov_parse_capture(const char *, size_t, int, int, OvParsed *);
++void	 ov_parsed_free(OvParsed *);
++
++/* Off-screen canvas. */
++typedef struct {
++	char		 ch[32];
++	unsigned char	 width;
++	int32_t		 fg;
++	int32_t		 bg;
++	unsigned char	 attrs;
++} OvGCell;
++
++typedef struct {
++	OvGCell	*cells;
++	int	 cols;
++	int	 rows;
++	int32_t	 default_bg;
++} OvCanvas;
++
++void	 ov_canvas_init(OvCanvas *, int, int, int32_t);
++void	 ov_canvas_free(OvCanvas *);
++void	 ov_canvas_clear(OvCanvas *, int32_t);
++void	 ov_canvas_fill(OvCanvas *, int, int, int, int, const char *,
++	     int32_t, int32_t, int);
++int	 ov_canvas_put(OvCanvas *, int, int, const char *, int32_t, int32_t,
++	     int);
++int	 ov_canvas_text(OvCanvas *, int, int, const char *, int32_t, int32_t,
++	     int, int);
++void	 ov_canvas_hline(OvCanvas *, int, int, int, const char *, int32_t,
++	     int32_t, int);
++void	 ov_canvas_vline(OvCanvas *, int, int, int, const char *, int32_t,
++	     int32_t, int);
++
++/* Diff renderer. */
++typedef struct {
++	OvCanvas prev;
++	int	 valid;
++} OvRenderer;
++
++void	 ov_renderer_init(OvRenderer *);
++void	 ov_renderer_free(OvRenderer *);
++void	 ov_renderer_render(OvRenderer *, const OvCanvas *, OvBuf *);
++
++/* Key decoder. */
++enum ov_key_kind {
++	OV_KEY_CHAR,
++	OV_KEY_CTRL,
++	OV_KEY_NAMED,
++	OV_KEY_ALT,
++	OV_KEY_MOUSE
++};
++
++enum ov_named {
++	OV_NONE = 0,
++	OV_ENTER,
++	OV_TAB,
++	OV_BACKTAB,
++	OV_ESC,
++	OV_SPACE,
++	OV_UP,
++	OV_DOWN,
++	OV_LEFT,
++	OV_RIGHT,
++	OV_HOME,
++	OV_END,
++	OV_PGUP,
++	OV_PGDN,
++	OV_BACKSPACE,
++	OV_INSERT,
++	OV_DELETE,
++	OV_F1,
++	OV_F2,
++	OV_F3,
++	OV_F4,
++	OV_F5,
++	OV_F6,
++	OV_F7,
++	OV_F8,
++	OV_F9,
++	OV_F10,
++	OV_F11,
++	OV_F12
++};
++
++typedef struct {
++	int	kind;
++	uint32_t cp;		/* CHAR / ALT */
++	int	code;		/* CTRL byte */
++	int	named;		/* NAMED */
++	int	mouse_b;
++	int	mouse_x;
++	int	mouse_y;
++	int	mouse_press;
++} OvKey;
++
++typedef struct {
++	OvKey	*items;
++	size_t	 n;
++	size_t	 cap;
++} OvKeyVec;
++
++void	 ov_keyvec_clear(OvKeyVec *);
++void	 ov_keyvec_free(OvKeyVec *);
++
++typedef struct {
++	unsigned char	 buf[4096];
++	size_t		 len;
++	double		 esc_deadline;
++	double		 esc_timeout;
++} OvKeyDecoder;
++
++void	 ov_keydec_init(OvKeyDecoder *);
++void	 ov_keydec_feed(OvKeyDecoder *, const unsigned char *, size_t, double,
++	     OvKeyVec *);
++void	 ov_keydec_tick(OvKeyDecoder *, double, OvKeyVec *);
++double	 ov_keydec_deadline(const OvKeyDecoder *);
++
++/* Hidden TUI entry point (same tmux binary, argv[1] == "--overview-tui"). */
++int	 overview_tui_main(int, char **);
++
++#endif /* TMUX_OVERVIEW_H */
+diff --git a/tmux.c b/tmux.c
+index ab7c513..f0364de 100644
+--- a/tmux.c
++++ b/tmux.c
+@@ -123,6 +123,22 @@ areshell(const char *shell)
+ 	return (0);
+ }
+ 
++
++/*
++ * The agent-tmux package installs the binary under a different name so it can
++ * coexist with stock tmux.  Detect that name to keep a separate default
++ * socket and read an extra agent-tmux.conf without changing tmux behaviour.
++ */
++static int
++is_agent_tmux(void)
++{
++	const char	*progname = getprogname();
++
++	if (*progname == '-')
++		progname++;
++	return (strcmp(progname, "agent-tmux") == 0);
++}
++
+ static char *
+ expand_path(const char *path, const char *home)
+ {
+@@ -211,7 +227,7 @@ make_label(const char *label, char **cause)
+ 
+ 	*cause = NULL;
+ 	if (label == NULL)
+-		label = "default";
++		label = is_agent_tmux() ? "agent-tmux" : "default";
+ 	uid = getuid();
+ 
+ 	expand_paths(TMUX_SOCK, &paths, &n, 0);
+@@ -400,6 +416,9 @@ main(int argc, char **argv)
+ 	const struct options_table_entry	*oe;
+ 	u_int					 i;
+ 
++	if (argc > 1 && strcmp(argv[1], "--overview-tui") == 0)
++		return (overview_tui_main(argc, argv));
++
+ 	if (setlocale(LC_CTYPE, "en_US.UTF-8") == NULL &&
+ 	    setlocale(LC_CTYPE, "C.UTF-8") == NULL) {
+ 		if (setlocale(LC_CTYPE, "") == NULL)
+@@ -421,6 +440,31 @@ main(int argc, char **argv)
+ 	if ((cwd = find_cwd()) != NULL)
+ 		environ_set(global_environ, "PWD", 0, "%s", cwd);
+ 	expand_paths(TMUX_CONF, &cfg_files, &cfg_nfiles, 1);
++	if (is_agent_tmux()) {
++		char	**extra;
++		u_int	  nextra, j, k;
++		int	  dup;
++
++		expand_paths("~/.agent-tmux.conf:"
++		    "$XDG_CONFIG_HOME/agent-tmux/agent-tmux.conf",
++		    &extra, &nextra, 1);
++		for (j = 0; j < nextra; j++) {
++			dup = 0;
++			for (k = 0; k < cfg_nfiles; k++) {
++				if (strcmp(cfg_files[k], extra[j]) == 0) {
++					dup = 1;
++					break;
++				}
++			}
++			if (!dup) {
++				cfg_files = xreallocarray(cfg_files,
++				    cfg_nfiles + 1, sizeof *cfg_files);
++				cfg_files[cfg_nfiles++] = extra[j];
++			} else
++				free(extra[j]);
++		}
++		free(extra);
++	}
+ 
+ 	while ((opt = getopt(argc, argv, "2c:CDdf:hlL:NqS:T:uUvV")) != -1) {
+ 		switch (opt) {
+@@ -561,8 +605,22 @@ main(int argc, char **argv)
+ 	if (path == NULL && label == NULL) {
+ 		s = getenv("TMUX");
+ 		if (s != NULL && *s != '\0' && *s != ',') {
+-			path = xstrdup(s);
+-			path[strcspn(path, ",")] = '\0';
++			char		*tpath;
++			const char	*base;
++
++			tpath = xstrdup(s);
++			tpath[strcspn(tpath, ",")] = '\0';
++			base = strrchr(tpath, '/');
++			base = (base != NULL) ? base + 1 : tpath;
++			/*
++			 * Do not attach to a stock tmux server's default
++			 * socket; agent-tmux keeps its own default server so
++			 * the overview command is always available.
++			 */
++			if (is_agent_tmux() && strcmp(base, "default") == 0)
++				free(tpath);
++			else
++				path = tpath;
+ 		}
+ 	}
+ 	if (path == NULL) {
+diff --git a/tmux.h b/tmux.h
+index b577e48..da9abb5 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -3192,6 +3192,9 @@ char		*cmd_template_replace(const char *, const char *, int);
+ enum cmd_retval	 cmd_attach_session(struct cmdq_item *, const char *, int, int,
+ 		     int, const char *, int, const char *);
+ 
++/* cmd-overview.c */
++int		 overview_tui_main(int, char **);
++
+ /* cmd-parse.c */
+ struct cmd_parse_result *cmd_parse_from_file(FILE *, struct cmd_parse_input *);
+ struct cmd_parse_result *cmd_parse_from_string(const char *,
