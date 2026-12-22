@@ -1,0 +1,56 @@
+# Maintainer: xw-27 <271433498+xw-27@users.noreply.github.com>
+#
+# tmux 3.8a with the overview patch: a native `overview` command (an overlay
+# on the client's view stack) that shows a live, read-only wall of every pane
+# without touching pane geometry or native behaviour.
+#
+# The installed command is /usr/bin/tmux and reports `tmux 3.8a-overview`,
+# so it stays drop-in compatible with stock tmux for agents and scripts.
+#
+# The patch adds no default key bindings. Bind it yourself in ~/.tmux.conf:
+#   bind-key   g   overview
+#   bind-key -n M-g overview
+# and optionally tune @overview-key, @overview-alt-key, @overview-refresh-ms, ...
+
+pkgname=tmux-overview
+pkgver=3.8a.overview
+pkgrel=1
+pkgdesc='tmux 3.8a with the native overview dashboard overlay'
+url='https://github.com/xw-27/agent-tmux'
+arch=('x86_64' 'aarch64')
+license=('ISC')
+provides=('tmux')
+conflicts=('tmux')
+depends=('libevent' 'ncurses' 'libutempter' 'systemd-libs')
+makedepends=('git' 'systemd')
+source=("git+https://github.com/tmux/tmux.git#tag=3.8a"
+        "tmux-3.8a-overview.patch")
+sha256sums=('SKIP'
+            '82c49c79cdd34a898a20eac6245651b9720ba60e5f51b15bfe8302c3963427d7')
+
+prepare() {
+  cd tmux
+
+  git reset -q --hard
+  git clean -qfdx
+  git apply --verbose "$srcdir/tmux-3.8a-overview.patch"
+  sh autogen.sh
+}
+
+build() {
+  cd tmux
+
+  ./configure \
+    --prefix=/usr \
+    --enable-sixel \
+    --enable-systemd \
+    --enable-utempter
+  make
+}
+
+package() {
+  cd tmux
+
+  make install DESTDIR="$pkgdir"
+  install -D -m0644 COPYING "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

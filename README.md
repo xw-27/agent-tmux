@@ -6,7 +6,25 @@
 - 大屏是客户端视图栈上的临时覆盖层，关闭后不残留进程或 Server 状态；
 - `tmux -V` 显示 `tmux 3.8a-overview`，用于区分自构建版本。
 
+当前大屏的界面设计、配色与交互说明见 [`docs/overview-design.md`](docs/overview-design.md)。
+
 ## 安装
+
+### 本地 pacman / AUR 包（Arch Linux）
+
+`packaging/aur/` 提供本地 PKGBUILD（包名 `tmux-overview`，安装 `/usr/bin/tmux`，`provides`/`conflicts` 为 `tmux`）。需要 `base-devel` 和 `git`：
+
+```bash
+git clone https://github.com/xw-27/agent-tmux.git
+cd agent-tmux
+paru -Bi packaging/aur
+# 或
+(cd packaging/aur && makepkg -si)
+```
+
+若系统已安装官方 `tmux`，请先 `sudo pacman -Rns tmux`（包会声明与 `tmux` 冲突）。
+
+### 源码构建
 
 依赖 tmux 3.8a 的常规构建环境：`gcc`、`make`、`autoconf`、`automake`、`pkg-config`、`bison`、`libevent`、`ncurses`。
 
