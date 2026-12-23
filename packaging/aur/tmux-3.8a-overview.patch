@@ -1,5 +1,5 @@
 diff --git a/Makefile.am b/Makefile.am
-index 60770fd..317c387 100644
+index 60770fd..2d8b227 100644
 --- a/Makefile.am
 +++ b/Makefile.am
 @@ -121,6 +121,7 @@ dist_tmux_SOURCES = \
@@ -10,7 +10,15 @@ index 60770fd..317c387 100644
  	cmd-parse.y \
  	cmd-paste-buffer.c \
  	cmd-pipe-pane.c \
-@@ -187,6 +188,9 @@ dist_tmux_SOURCES = \
+@@ -154,6 +155,7 @@ dist_tmux_SOURCES = \
+ 	cmd-switch-client.c \
+ 	cmd-unbind-key.c \
+ 	cmd-wait-for.c \
++	cmd-wait-pane.c \
+ 	cmd.c \
+ 	colour.c \
+ 	compat.h \
+@@ -187,6 +189,9 @@ dist_tmux_SOURCES = \
  	names.c \
  	options-table.c \
  	options.c \
@@ -228,8 +236,559 @@ index 0000000..b1502fb
 +	}
 +	return (wait ? CMD_RETURN_WAIT : CMD_RETURN_NORMAL);
 +}
+diff --git a/cmd-wait-pane.c b/cmd-wait-pane.c
+new file mode 100644
+index 0000000..f40f655
+--- /dev/null
++++ b/cmd-wait-pane.c
+@@ -0,0 +1,545 @@
++/* cmd-wait-pane.c - block until a pane matches, settles or exits. */
++
++#include <sys/types.h>
++#include <sys/wait.h>
++
++#include <regex.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "tmux.h"
++
++#define WAIT_PANE_TICK		50
++#define WAIT_PANE_STATUS_GRACE	1000
++
++#define WAIT_PANE_EXIT_TIMEOUT	2
++#define WAIT_PANE_EXIT_EXITED	3
++
++static enum cmd_retval	cmd_wait_pane_exec(struct cmd *, struct cmdq_item *);
++
++const struct cmd_entry cmd_wait_pane_entry = {
++	.name = "wait-pane",
++	.alias = "waitp",
++
++	.args = { "b:cF:hi:l:m:s:t:T:x", 0, 0, NULL },
++	.usage = "[-chx] [-b busy-regex] [-F format] [-i ignore-regex] "
++		 "[-l lines] [-m regex] [-s stable-ms] [-T timeout-ms] "
++		 CMD_TARGET_PANE_USAGE,
++
++	.target = { 't', CMD_FIND_PANE, 0 },
++
++	.flags = 0,
++	.exec = cmd_wait_pane_exec
++};
++
++static const char *cmd_wait_pane_help_text[] = {
++"usage: tmux wait-pane [-chx] [-b busy-regex] [-F format] [-i ignore-regex]",
++"                      [-l lines] [-m regex] [-s stable-ms] [-T timeout-ms]",
++"                      [-t target-pane]",
++"",
++"Block until something happens in a pane, then print one status line and",
++"optionally the last lines of the screen. Meant for scripts and AI agents",
++"that drive programs inside tmux and should not have to guess sleep times.",
++"",
++"Conditions (give at least one of -m, -s, -x; the first one met wins):",
++"  -m regex      a visible line matches the extended regular expression",
++"  -s ms         the visible text has not changed for ms milliseconds",
++"  -x            the program running in the pane exits",
++"  -T ms         give up after ms milliseconds (default: wait forever)",
++"",
++"Tuning:",
++"  -b regex      busy marker: while any visible line matches, the pane is",
++"                never considered stable (spinners, \"esc to interrupt\")",
++"  -i regex      ignore matching lines when deciding whether the text",
++"                changed (clocks, elapsed-time counters)",
++"  -c            only check -m and -s after the text first changes, so a",
++"                prompt that is already on screen does not match at once",
++"",
++"Output:",
++"  -F format     status line format, default \"#{wait_reason}\"; -F '' prints",
++"                no status line. Extra format variables: wait_reason,",
++"                wait_elapsed (ms), wait_match (the matched line) and",
++"                wait_exit_status (empty if the program has not exited)",
++"  -l lines      after the status line, print the last N non-blank lines",
++"                of the screen",
++"  -t pane       target pane (default: the current pane)",
++"",
++"Result (wait_reason and exit status):",
++"  match     0   a line matched -m",
++"  stable    0   -s was satisfied",
++"  exited    0   the program exited and -x was given",
++"  exited    3   the program exited (or the pane closed) without -x",
++"  timeout   2   -T expired",
++"  (error)   1   bad arguments or no such pane",
++"",
++"Send and wait in one go: commands joined with \\; run back to back inside",
++"the server, so output produced right after send-keys cannot be missed:",
++"  tmux send-keys -t build 'make test' Enter \\; \\",
++"      wait-pane -t build -c -s 1500 -m '\\$ $' -l 30 -T 600000",
++"",
++"Examples:",
++"  # interactive AI CLI: done once the busy marker is gone for 2s",
++"  tmux send-keys -t ai 'fix the failing test' Enter \\; \\",
++"      wait-pane -t ai -c -s 2000 -b 'esc to interrupt' -l 40 -T 900000",
++"",
++"  # wait for a confirmation prompt to appear",
++"  tmux wait-pane -t ai -m 'Do you trust|Allow .*\\?' -l 15 -T 60000",
++"",
++"  # wait for a command run in its own window and get its exit status",
++"  tmux new-window -d -n job 'make -j8' \\; \\",
++"      wait-pane -t job -x -F '#{wait_reason} #{wait_exit_status}' -l 20",
++NULL
++};
++
++enum wait_pane_reason {
++	WAIT_PANE_MATCH,
++	WAIT_PANE_STABLE,
++	WAIT_PANE_EXITED,
++	WAIT_PANE_TIMEOUT
++};
++
++struct wait_pane {
++	struct cmdq_item	*item;
++	struct window_pane	*wp;
++	struct event		 timer;
++
++	regex_t			 re_match;
++	regex_t			 re_busy;
++	regex_t			 re_ignore;
++	int			 has_match;
++	int			 has_busy;
++	int			 has_ignore;
++
++	int			 after_change;
++	int			 want_exit;
++	u_int			 tail;
++	uint64_t		 stable;
++	uint64_t		 timeout;
++	char			*format;
++
++	uint64_t		 start;
++	uint64_t		 last_change;
++	uint64_t		 exited_at;
++	uint64_t		 baseline;
++	uint64_t		 hash;
++	int			 changed;
++
++	uint64_t		 generation;
++	u_int			 sx;
++	u_int			 sy;
++	int			 busy;
++	const char		*hit;
++	char			**lines;
++	u_int			 nlines;
++	char			*matched;
++
++	TAILQ_ENTRY(wait_pane)	 entry;
++};
++static TAILQ_HEAD(, wait_pane) wait_panes = TAILQ_HEAD_INITIALIZER(wait_panes);
++
++static void	cmd_wait_pane_timer(int, short, void *);
++
++static int
++cmd_wait_pane_wants_value(const char *arg)
++{
++	return (arg[0] == '-' && arg[1] != '\0' && arg[2] == '\0' &&
++	    strchr("bFilmstT", arg[1]) != NULL);
++}
++
++int
++cmd_wait_pane_help_requested(int argc, char **argv)
++{
++	int	i;
++
++	if (argc < 1 || (strcmp(argv[0], "wait-pane") != 0 &&
++	    strcmp(argv[0], "waitp") != 0))
++		return (0);
++	for (i = 1; i < argc; i++) {
++		if (strcmp(argv[i], ";") == 0 || strcmp(argv[i], "--") == 0)
++			break;
++		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0)
++			return (1);
++		if (cmd_wait_pane_wants_value(argv[i]))
++			i++;
++	}
++	return (0);
++}
++
++void
++cmd_wait_pane_print_help(FILE *f)
++{
++	u_int	i;
++
++	for (i = 0; cmd_wait_pane_help_text[i] != NULL; i++)
++		fprintf(f, "%s\n", cmd_wait_pane_help_text[i]);
++}
++
++static void
++cmd_wait_pane_free_lines(struct wait_pane *wpw)
++{
++	u_int	i;
++
++	for (i = 0; i < wpw->nlines; i++)
++		free(wpw->lines[i]);
++	free(wpw->lines);
++	wpw->lines = NULL;
++	wpw->nlines = 0;
++}
++
++/*
++ * Read the visible screen as plain text and return a hash of the lines not
++ * matched by -i, noting whether a busy or match line is present. The screen
++ * is only read again when the pane has produced output or changed size.
++ */
++static uint64_t
++cmd_wait_pane_read(struct wait_pane *wpw)
++{
++	struct window_pane	*wp = wpw->wp;
++	struct screen		*s = &wp->base;
++	struct grid		*gd = s->grid;
++	u_int			 sx = screen_size_x(s), sy = screen_size_y(s);
++	u_int			 y;
++	uint64_t		 hash = 14695981039346656037ULL;
++	const u_char		*cp;
++	char			*line;
++
++	if (wpw->lines != NULL && wpw->generation == wp->output_generation &&
++	    wpw->sx == sx && wpw->sy == sy)
++		return (wpw->hash);
++	wpw->generation = wp->output_generation;
++	wpw->sx = sx;
++	wpw->sy = sy;
++
++	cmd_wait_pane_free_lines(wpw);
++	wpw->lines = xreallocarray(NULL, sy, sizeof *wpw->lines);
++	wpw->busy = 0;
++	wpw->hit = NULL;
++
++	for (y = 0; y < sy; y++) {
++		line = grid_string_cells(gd, 0, gd->hsize + y, sx, NULL,
++		    GRID_STRING_EMPTY_CELLS|GRID_STRING_TRIM_SPACES, s);
++		wpw->lines[wpw->nlines++] = line;
++
++		if (wpw->has_busy && regexec(&wpw->re_busy, line, 0, NULL, 0) == 0)
++			wpw->busy = 1;
++		if (wpw->has_match && wpw->hit == NULL &&
++		    regexec(&wpw->re_match, line, 0, NULL, 0) == 0)
++			wpw->hit = line;
++		if (wpw->has_ignore &&
++		    regexec(&wpw->re_ignore, line, 0, NULL, 0) == 0)
++			continue;
++
++		for (cp = (const u_char *)line; *cp != '\0'; cp++) {
++			hash ^= *cp;
++			hash *= 1099511628211ULL;
++		}
++		hash ^= '\n';
++		hash *= 1099511628211ULL;
++	}
++	return (hash);
++}
++
++static const char *
++cmd_wait_pane_reason_name(enum wait_pane_reason reason)
++{
++	switch (reason) {
++	case WAIT_PANE_MATCH:
++		return ("match");
++	case WAIT_PANE_STABLE:
++		return ("stable");
++	case WAIT_PANE_EXITED:
++		return ("exited");
++	case WAIT_PANE_TIMEOUT:
++		return ("timeout");
++	}
++	return ("unknown");
++}
++
++static void
++cmd_wait_pane_release(struct wait_pane *wpw)
++{
++	struct window_pane	*wp = wpw->wp;
++
++	evtimer_del(&wpw->timer);
++	TAILQ_REMOVE(&wait_panes, wpw, entry);
++
++	if (wpw->want_exit) {
++		wp->exit_waiters--;
++		if (wp->exit_waiters == 0 && (~wp->flags & PANE_DESTROYED) &&
++		    (wp->flags & PANE_EXITED) && window_pane_destroy_ready(wp))
++			server_destroy_pane(wp, 1);
++	}
++	window_pane_remove_ref(wp, __func__);
++
++	if (wpw->has_match)
++		regfree(&wpw->re_match);
++	if (wpw->has_busy)
++		regfree(&wpw->re_busy);
++	if (wpw->has_ignore)
++		regfree(&wpw->re_ignore);
++	cmd_wait_pane_free_lines(wpw);
++	free(wpw->matched);
++	free(wpw->format);
++	free(wpw);
++}
++
++static void
++cmd_wait_pane_finish(struct wait_pane *wpw, enum wait_pane_reason reason)
++{
++	struct cmdq_item	*item = wpw->item;
++	struct client		*c = cmdq_get_client(item);
++	struct window_pane	*wp = wpw->wp;
++	struct format_tree	*ft;
++	char			*expanded;
++	u_int			 first, last;
++	int			 retval = 0;
++
++	if (reason == WAIT_PANE_TIMEOUT)
++		retval = WAIT_PANE_EXIT_TIMEOUT;
++	else if (reason == WAIT_PANE_EXITED && !wpw->want_exit)
++		retval = WAIT_PANE_EXIT_EXITED;
++
++	if (*wpw->format != '\0') {
++		ft = format_create(c, item, FORMAT_NONE, 0);
++		if (~wp->flags & PANE_DESTROYED)
++			format_defaults(ft, NULL, NULL, NULL, wp);
++		format_add(ft, "wait_reason", "%s",
++		    cmd_wait_pane_reason_name(reason));
++		format_add(ft, "wait_elapsed", "%llu",
++		    (unsigned long long)(get_timer() - wpw->start));
++		format_add(ft, "wait_match", "%s",
++		    wpw->matched != NULL ? wpw->matched : "");
++		if ((wp->flags & PANE_STATUSREADY) && WIFEXITED(wp->status))
++			format_add(ft, "wait_exit_status", "%d",
++			    WEXITSTATUS(wp->status));
++		else if ((wp->flags & PANE_STATUSREADY) &&
++		    WIFSIGNALED(wp->status))
++			format_add(ft, "wait_exit_status", "%d",
++			    128 + WTERMSIG(wp->status));
++		else
++			format_add(ft, "wait_exit_status", "%s", "");
++		expanded = format_expand(ft, wpw->format);
++		cmdq_print(item, "%s", expanded);
++		free(expanded);
++		format_free(ft);
++	}
++
++	if (wpw->tail != 0 && wpw->nlines != 0) {
++		last = wpw->nlines;
++		while (last > 0 && *wpw->lines[last - 1] == '\0')
++			last--;
++		first = (last > wpw->tail) ? last - wpw->tail : 0;
++		for (; first < last; first++)
++			cmdq_print(item, "%s", wpw->lines[first]);
++	}
++
++	if (c != NULL)
++		c->retval = retval;
++	cmdq_continue(item);
++	cmd_wait_pane_release(wpw);
++}
++
++static void
++cmd_wait_pane_check(struct wait_pane *wpw)
++{
++	struct window_pane	*wp = wpw->wp;
++	struct timeval		 tv = { 0, WAIT_PANE_TICK * 1000 };
++	uint64_t		 now = get_timer(), hash;
++	int			 armed, exited;
++
++	if (~wp->flags & PANE_DESTROYED) {
++		hash = cmd_wait_pane_read(wpw);
++		if (hash != wpw->hash || wpw->busy) {
++			wpw->hash = hash;
++			wpw->last_change = now;
++		}
++		if (hash != wpw->baseline)
++			wpw->changed = 1;
++		armed = (!wpw->after_change || wpw->changed);
++
++		if (armed && wpw->hit != NULL) {
++			wpw->matched = xstrdup(wpw->hit);
++			cmd_wait_pane_finish(wpw, WAIT_PANE_MATCH);
++			return;
++		}
++		if (armed && wpw->stable != 0 &&
++		    now - wpw->last_change >= wpw->stable) {
++			cmd_wait_pane_finish(wpw, WAIT_PANE_STABLE);
++			return;
++		}
++	}
++
++	exited = ((wp->flags & PANE_DESTROYED) || window_pane_exited(wp));
++	if (exited) {
++		if (wpw->exited_at == 0)
++			wpw->exited_at = now;
++		if ((wp->flags & (PANE_STATUSREADY|PANE_DESTROYED)) ||
++		    now - wpw->exited_at >= WAIT_PANE_STATUS_GRACE) {
++			cmd_wait_pane_finish(wpw, WAIT_PANE_EXITED);
++			return;
++		}
++	}
++
++	if (wpw->timeout != 0 && now - wpw->start >= wpw->timeout) {
++		cmd_wait_pane_finish(wpw, WAIT_PANE_TIMEOUT);
++		return;
++	}
++	evtimer_add(&wpw->timer, &tv);
++}
++
++static void
++cmd_wait_pane_timer(__unused int fd, __unused short events, void *data)
++{
++	cmd_wait_pane_check(data);
++}
++
++static int
++cmd_wait_pane_regcomp(struct cmdq_item *item, regex_t *re, const char *flag,
++    const char *pattern)
++{
++	char	errbuf[256];
++	int	error;
++
++	error = regcomp(re, pattern, REG_EXTENDED|REG_NOSUB);
++	if (error != 0) {
++		regerror(error, re, errbuf, sizeof errbuf);
++		cmdq_error(item, "%s: bad regex: %s", flag, errbuf);
++		return (-1);
++	}
++	return (0);
++}
++
++static uint64_t
++cmd_wait_pane_ms(struct args *args, u_char flag, struct cmdq_item *item,
++    int *failed)
++{
++	char		*cause;
++	long long	 n;
++
++	if (!args_has(args, flag))
++		return (0);
++	n = args_strtonum(args, flag, 1, 86400000LL * 365, &cause);
++	if (cause != NULL) {
++		cmdq_error(item, "-%c %s", flag, cause);
++		free(cause);
++		*failed = 1;
++		return (0);
++	}
++	return ((uint64_t)n);
++}
++
++static enum cmd_retval
++cmd_wait_pane_exec(struct cmd *self, struct cmdq_item *item)
++{
++	struct args		*args = cmd_get_args(self);
++	struct window_pane	*wp = cmdq_get_target(item)->wp;
++	struct wait_pane	*wpw;
++	struct timeval		 tv = { 0, 0 };
++	char			*cause;
++	int			 failed = 0;
++	u_int			 i;
++
++	if (args_has(args, 'h')) {
++		for (i = 0; cmd_wait_pane_help_text[i] != NULL; i++)
++			cmdq_print(item, "%s", cmd_wait_pane_help_text[i]);
++		return (CMD_RETURN_NORMAL);
++	}
++	if (cmdq_get_client(item) == NULL) {
++		cmdq_error(item, "not able to wait");
++		return (CMD_RETURN_ERROR);
++	}
++	if (!args_has(args, 'm') && !args_has(args, 's') &&
++	    !args_has(args, 'x')) {
++		cmdq_error(item, "need at least one of -m, -s or -x "
++		    "(see: tmux wait-pane -h)");
++		return (CMD_RETURN_ERROR);
++	}
++
++	wpw = xcalloc(1, sizeof *wpw);
++	wpw->item = item;
++	wpw->wp = wp;
++	wpw->after_change = args_has(args, 'c');
++	wpw->want_exit = args_has(args, 'x');
++	wpw->stable = cmd_wait_pane_ms(args, 's', item, &failed);
++	wpw->timeout = cmd_wait_pane_ms(args, 'T', item, &failed);
++	if (!failed && args_has(args, 'l')) {
++		wpw->tail = args_strtonum(args, 'l', 0, 10000, &cause);
++		if (cause != NULL) {
++			cmdq_error(item, "-l %s", cause);
++			free(cause);
++			failed = 1;
++		}
++	}
++	if (!failed && args_has(args, 'm')) {
++		if (cmd_wait_pane_regcomp(item, &wpw->re_match, "-m",
++		    args_get(args, 'm')) != 0)
++			failed = 1;
++		else
++			wpw->has_match = 1;
++	}
++	if (!failed && args_has(args, 'b')) {
++		if (cmd_wait_pane_regcomp(item, &wpw->re_busy, "-b",
++		    args_get(args, 'b')) != 0)
++			failed = 1;
++		else
++			wpw->has_busy = 1;
++	}
++	if (!failed && args_has(args, 'i')) {
++		if (cmd_wait_pane_regcomp(item, &wpw->re_ignore, "-i",
++		    args_get(args, 'i')) != 0)
++			failed = 1;
++		else
++			wpw->has_ignore = 1;
++	}
++	if (failed) {
++		if (wpw->has_match)
++			regfree(&wpw->re_match);
++		if (wpw->has_busy)
++			regfree(&wpw->re_busy);
++		free(wpw);
++		return (CMD_RETURN_ERROR);
++	}
++	if (args_has(args, 'F'))
++		wpw->format = xstrdup(args_get(args, 'F'));
++	else
++		wpw->format = xstrdup("#{wait_reason}");
++
++	window_pane_add_ref(wp, __func__);
++	if (wpw->want_exit)
++		wp->exit_waiters++;
++	TAILQ_INSERT_TAIL(&wait_panes, wpw, entry);
++
++	/*
++	 * Take the baseline now, before the event loop can read any output
++	 * caused by commands earlier in the same sequence (such as send-keys).
++	 */
++	wpw->start = wpw->last_change = get_timer();
++	wpw->baseline = wpw->hash = cmd_wait_pane_read(wpw);
++
++	evtimer_set(&wpw->timer, cmd_wait_pane_timer, wpw);
++	evtimer_add(&wpw->timer, &tv);
++	return (CMD_RETURN_WAIT);
++}
++
++void
++cmd_wait_pane_client_lost(struct client *c)
++{
++	struct wait_pane	*wpw, *wpw1;
++
++	TAILQ_FOREACH_SAFE(wpw, &wait_panes, entry, wpw1) {
++		if (cmdq_get_client(wpw->item) == c) {
++			cmdq_continue(wpw->item);
++			cmd_wait_pane_release(wpw);
++		}
++	}
++}
++
++void
++cmd_wait_pane_flush(void)
++{
++	struct wait_pane	*wpw, *wpw1;
++
++	TAILQ_FOREACH_SAFE(wpw, &wait_panes, entry, wpw1)
++		cmd_wait_pane_finish(wpw, WAIT_PANE_EXITED);
++}
 diff --git a/cmd.c b/cmd.c
-index 64fc0bb..00cf8b0 100644
+index 64fc0bb..82417ef 100644
 --- a/cmd.c
 +++ b/cmd.c
 @@ -76,6 +76,7 @@ extern const struct cmd_entry cmd_new_session_entry;
@@ -240,7 +799,15 @@ index 64fc0bb..00cf8b0 100644
  extern const struct cmd_entry cmd_paste_buffer_entry;
  extern const struct cmd_entry cmd_pipe_pane_entry;
  extern const struct cmd_entry cmd_previous_layout_entry;
-@@ -170,6 +171,7 @@ const struct cmd_entry *cmd_table[] = {
+@@ -119,6 +120,7 @@ extern const struct cmd_entry cmd_switch_mode_entry;
+ extern const struct cmd_entry cmd_unbind_key_entry;
+ extern const struct cmd_entry cmd_unlink_window_entry;
+ extern const struct cmd_entry cmd_wait_for_entry;
++extern const struct cmd_entry cmd_wait_pane_entry;
+ 
+ const struct cmd_entry *cmd_table[] = {
+ 	&cmd_attach_session_entry,
+@@ -170,6 +172,7 @@ const struct cmd_entry *cmd_table[] = {
  	&cmd_new_window_entry,
  	&cmd_next_layout_entry,
  	&cmd_next_window_entry,
@@ -248,6 +815,14 @@ index 64fc0bb..00cf8b0 100644
  	&cmd_paste_buffer_entry,
  	&cmd_pipe_pane_entry,
  	&cmd_previous_layout_entry,
+@@ -213,6 +216,7 @@ const struct cmd_entry *cmd_table[] = {
+ 	&cmd_unbind_key_entry,
+ 	&cmd_unlink_window_entry,
+ 	&cmd_wait_for_entry,
++	&cmd_wait_pane_entry,
+ 	NULL
+ };
+ 
 diff --git a/configure.ac b/configure.ac
 index 0dfa1a6..19a8280 100644
 --- a/configure.ac
@@ -4924,8 +5499,40 @@ index 0000000..afb6b4a
 +int	 overview_tui_main(int, char **);
 +
 +#endif /* TMUX_OVERVIEW_H */
+diff --git a/server-client.c b/server-client.c
+index e7468d2..718ad7c 100644
+--- a/server-client.c
++++ b/server-client.c
+@@ -506,6 +506,7 @@ server_client_lost(struct client *c)
+ 	log_debug("lost client %p", c);
+ 
+ 	cmd_wait_for_client_lost(c);
++	cmd_wait_pane_client_lost(c);
+ 	cmdq_next(c);
+ 
+ 	if (c->flags & CLIENT_ATTACHED) {
+diff --git a/server.c b/server.c
+index 27ff80c..c58f4ba 100644
+--- a/server.c
++++ b/server.c
+@@ -300,6 +300,7 @@ server_loop(void)
+ 	 * clients but don't actually exit until they've gone.
+ 	 */
+ 	cmd_wait_for_flush();
++	cmd_wait_pane_flush();
+ 	if (!TAILQ_EMPTY(&clients))
+ 		return (0);
+ 
+@@ -317,6 +318,7 @@ server_send_exit(void)
+ 	struct session	*s, *s1;
+ 
+ 	cmd_wait_for_flush();
++	cmd_wait_pane_flush();
+ 
+ 	TAILQ_FOREACH_SAFE(c, &clients, entry, c1) {
+ 		if (c->flags & CLIENT_SUSPENDED)
 diff --git a/tmux.c b/tmux.c
-index ab7c513..ddfbcf0 100644
+index ab7c513..6a48934 100644
 --- a/tmux.c
 +++ b/tmux.c
 @@ -400,6 +400,10 @@ main(int argc, char **argv)
@@ -4939,11 +5546,31 @@ index ab7c513..ddfbcf0 100644
  	if (setlocale(LC_CTYPE, "en_US.UTF-8") == NULL &&
  	    setlocale(LC_CTYPE, "C.UTF-8") == NULL) {
  		if (setlocale(LC_CTYPE, "") == NULL)
+@@ -488,6 +492,11 @@ main(int argc, char **argv)
+ 	argc -= optind;
+ 	argv += optind;
+ 
++	if (cmd_wait_pane_help_requested(argc, argv)) {
++		cmd_wait_pane_print_help(stdout);
++		exit(0);
++	}
++
+ 	if (shell_command != NULL && argc != 0)
+ 		usage(1);
+ 	if ((flags & CLIENT_NOFORK) && argc != 0)
 diff --git a/tmux.h b/tmux.h
-index b577e48..da9abb5 100644
+index b577e48..ebb263d 100644
 --- a/tmux.h
 +++ b/tmux.h
-@@ -3192,6 +3192,9 @@ char		*cmd_template_replace(const char *, const char *, int);
+@@ -1364,6 +1364,7 @@ struct window_pane {
+ 	struct timeval	 dead_time;
+ 	struct cmdq_item *wait_item;
+ 	struct spawn_editor_state *editor;
++	u_int		 exit_waiters;
+ 
+ 	uint64_t	 output_generation;
+ 	time_t		 last_output_time;
+@@ -3192,6 +3193,9 @@ char		*cmd_template_replace(const char *, const char *, int);
  enum cmd_retval	 cmd_attach_session(struct cmdq_item *, const char *, int, int,
  		     int, const char *, int, const char *);
  
@@ -4953,3 +5580,29 @@ index b577e48..da9abb5 100644
  /* cmd-parse.c */
  struct cmd_parse_result *cmd_parse_from_file(FILE *, struct cmd_parse_input *);
  struct cmd_parse_result *cmd_parse_from_string(const char *,
+@@ -3251,6 +3255,12 @@ void printflike(2, 3) cmdq_error(struct cmdq_item *, const char *, ...);
+ void	cmd_wait_for_client_lost(struct client *);
+ void	cmd_wait_for_flush(void);
+ 
++/* cmd-wait-pane.c */
++int	cmd_wait_pane_help_requested(int, char **);
++void	cmd_wait_pane_print_help(FILE *);
++void	cmd_wait_pane_client_lost(struct client *);
++void	cmd_wait_pane_flush(void);
++
+ /* client.c */
+ int	client_main(struct event_base *, int, char **, uint64_t, int);
+ 
+diff --git a/window.c b/window.c
+index 775afcb..2e2695b 100644
+--- a/window.c
++++ b/window.c
+@@ -512,6 +512,8 @@ window_pane_destroy_ready(struct window_pane *wp)
+ 		return (0);
+ 	if (wp->editor != NULL && (~wp->flags & PANE_STATUSREADY))
+ 		return (0);
++	if (wp->exit_waiters != 0 && (~wp->flags & PANE_STATUSREADY))
++		return (0);
+ 	return (1);
+ }
+ 

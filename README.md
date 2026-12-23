@@ -1,18 +1,58 @@
 # agent-tmux
 
-基于 **tmux 3.8a** 的原生源码补丁（[`patches/tmux-3.8a-overview.patch`](patches/tmux-3.8a-overview.patch)）：新增一个 `overview` 命令和全屏监控大屏覆盖层，其余全部是原生 tmux，构建产物就是 `tmux`，与原版完全兼容（同样的命令、默认 Socket、`~/.tmux.conf`）。
+## 项目信息
 
-- 只读采样各终端输出，不改 PTY 尺寸、不触发 `SIGWINCH`、不占用默认快捷键；
-- 大屏是客户端视图栈上的临时覆盖层，关闭后不残留进程或 Server 状态；
-- `tmux -V` 显示 `tmux 3.8a-overview`，用于区分自构建版本。
+基于 **tmux 3.8a** 的原生源码补丁（[`patches/tmux-3.8a-overview.patch`](patches/tmux-3.8a-overview.patch)），面向"在 tmux 里同时跑多个 AI 编程助手"的场景：人用 `overview` 大屏看全局，脚本和 AI 用 `wait-pane` 精确等待终端事件。
 
-当前大屏的界面设计、配色与交互说明见 [`docs/overview-design.md`](docs/overview-design.md)。
+- 其余全部是原生 tmux：构建产物就是 `tmux`，命令、默认 Socket、`~/.tmux.conf` 与原版完全兼容；
+- 不安装任何默认快捷键，不改变原生行为；
+- `tmux -V` 显示 `tmux 3.8a-overview`，用于区分自构建版本；
+- 以 [MIT](LICENSE) 许可发布；补丁基于上游 [tmux 3.8a](https://github.com/tmux/tmux)（BSD-2-Clause / BSD-3-Clause / ISC），上游代码版权归其作者所有。
 
-## 安装
+## 新增特性
 
-### 本地 pacman / AUR 包（Arch Linux）
+### `overview`：全屏监控大屏
 
-`packaging/aur/` 提供本地 PKGBUILD（包名 `tmux-overview`，安装 `/usr/bin/tmux`，`provides`/`conflicts` 为 `tmux`）。需要 `base-devel` 和 `git`：
+只读采样所有终端输出，以卡片墙实时展示每个 pane 的最新内容，不改 PTY 尺寸、不触发 `SIGWINCH`，关闭后不残留进程或 Server 状态。
+
+```bash
+tmux overview            # 任意裸终端直接进入大屏（无需已有会话）
+```
+
+```tmux
+# ~/.tmux.conf：在 tmux 内用快捷键打开
+bind-key   g   overview    # Prefix + g
+bind-key -n M-g overview   # Alt + g
+```
+
+- 方向键 / `hjkl` 移动焦点，`Space` 无损窥视，`Enter` 跳转到该终端（冷启动时直接 attach），`n` 新建会话，`q` 退出；
+- 活跃终端绿点高亮并带余晖衰减，刚结束输出的终端有琥珀色提醒；
+- 自动分页、跨会话跳转与焦点记忆、多客户端互不干扰，终端销毁后自动重排。
+
+完整按键、`@overview-*` 配置项与界面设计见 [`docs/overview-design.md`](docs/overview-design.md)。
+
+### `wait-pane`：给脚本和 AI 用的阻塞等待
+
+通过 tmux 驱动交互程序时，`send-keys` 发完就返回，原本只能猜一个 `sleep` 时长再 `capture-pane`。`wait-pane` 会一直阻塞，直到下面任一条件满足：屏幕出现匹配的行（`-m`）、文字在指定时间内不再变化（`-s`）、进程退出（`-x`）或超时（`-T`）。返回时可以附带屏幕最后几行（`-l`）。
+
+```bash
+# 发送和等待写在同一条命令序列里，在 server 内连续执行，不会漏掉发送后立刻出现的输出
+tmux send-keys -t ai '修复这个测试' Enter \; \
+    wait-pane -t ai -c -s 2000 -b 'esc to interrupt' -l 40 -T 900000
+```
+
+- `-b` 指定"忙碌"标记（如 spinner 所在行），只要它还在屏幕上就不判定为稳定；`-i` 忽略时钟这类一直在跳的行；
+- `-c` 只在屏幕首次变化后才开始判断，避免已经显示在屏幕上的提示符被立刻匹配；
+- 退出码：`0` 条件满足，`1` 参数错误或找不到 pane，`2` 超时，`3` 未指定 `-x` 时进程退出或 pane 被关闭；
+- `-x` 能拿到进程的真实退出码（`#{wait_exit_status}`），即使 pane 在进程退出后自动关闭也一样。
+
+完整说明、格式变量和示例：`tmux wait-pane -h`（不需要启动 tmux server）。
+
+## 安装方法
+
+### Arch Linux：AUR 包（推荐）
+
+[`packaging/aur/`](packaging/aur) 提供 PKGBUILD，包名 `tmux-overview`，安装到 `/usr/bin/tmux`，并声明 `provides`/`conflicts=tmux`。需要 `base-devel` 和 `git`：
 
 ```bash
 git clone https://github.com/xw-27/agent-tmux.git
@@ -22,9 +62,11 @@ paru -Bi packaging/aur
 (cd packaging/aur && makepkg -si)
 ```
 
-若系统已安装官方 `tmux`，请先 `sudo pacman -Rns tmux`（包会声明与 `tmux` 冲突）。
+- 已安装官方 `tmux` 时，pacman 会提示冲突并询问是否替换，确认即可；
+- 升级：`git pull` 后重新执行上面的命令；
+- 装好后，正在运行的 tmux Server 仍是旧二进制。执行 `tmux kill-server`（会关闭所有会话）后重新启动，才会用上新版本。
 
-### 源码构建
+### 其他系统：源码构建
 
 依赖 tmux 3.8a 的常规构建环境：`gcc`、`make`、`autoconf`、`automake`、`pkg-config`、`bison`、`libevent`、`ncurses`。
 
@@ -35,107 +77,4 @@ cd agent-tmux
 sudo install -Dm755 .build/tmux-3.8a/tmux /usr/local/bin/tmux
 ```
 
-`/usr/local/bin` 在 PATH 中优先于 `/usr/bin`，因此 `tmux` 会使用自构建版本。如果之前已有 tmux Server 在运行，先执行 `tmux kill-server`，再重新启动才会使用新二进制。
-
-不装到系统也可以直接用 `.build/tmux-3.8a/tmux`。
-
-手工应用补丁：
-
-```bash
-git clone --branch 3.8a --depth 1 https://github.com/tmux/tmux.git
-cd tmux && git apply /path/to/agent-tmux/patches/tmux-3.8a-overview.patch
-sh autogen.sh && ./configure && make -j4
-```
-
-## 使用
-
-**冷启动（推荐）**：任意裸终端直接执行，无需已有会话或客户端——
-
-```bash
-tmux overview
-```
-
-无会话时大屏显示空态并持续轮询，新会话出现后自动上墙；按 `n` 新建会话，按 `Enter` 退出大屏并 attach 到选中终端。
-
-也可以在 tmux 内打开覆盖层，写入 `~/.tmux.conf`：
-
-```tmux
-bind-key   g   overview    # Prefix + g
-bind-key -n M-g overview   # Alt + g
-```
-
-启动并进入 tmux 会话后，按 `Ctrl-b g` / `Alt+g` 打开大屏。也可以在已连接客户端的 tmux 会话里直接执行：
-
-```bash
-tmux overview -c client-name
-tmux overview -t %3
-```
-
-### 操作
-
-| 按键 | 作用 |
-| --- | --- |
-| 方向键 / `h j k l` / `Home` `End` / `Tab` / 鼠标 | 移动焦点 |
-| `PgUp` `PgDn` / `[` `]` | 翻页 |
-| `n` | 独立模式（冷启动）下新建会话 `ov-N` |
-| `1`–`9` | 跳到当前页第 N 个终端 |
-| `Space` | 无损窥视选中终端；再按缩回网格 |
-| `Enter` | 跳到选中终端（覆盖层：`Session → Window → Pane`；独立模式：attach 过去） |
-| 窥视中 `←` `→` / `h` `l` | 横向滚动 |
-| 窥视中 `[` `]` | 切换上 / 下一个终端 |
-| `q` / `Esc` / `Prefix` + `@overview-key` / `M-g` | 关闭大屏 |
-
-重新打开大屏时，选中框仍停在已跳转的终端上；目标终端已销毁时自动顺移到相邻终端。
-
-### 配置项
-
-```tmux
-set -g @overview-key             g      # 大屏内同键退出（配合 prefix）
-set -g @overview-alt-key         M-g    # Alt 组合退出键；off / none / disabled 关闭
-set -g @overview-refresh-ms      200    # 采样间隔（毫秒，下限 50）
-set -g @overview-active-ms       1500   # 输出变化后活跃高亮保持时间
-set -g @overview-min-card-width  26     # 卡片最小宽度
-set -g @overview-min-card-height 7      # 卡片最小高度
-set -g @overview-show-clock      on     # 顶栏时钟
-```
-
-### 功能
-
-- 冷启动：裸终端 `tmux overview` 直接进大屏，无会话空态轮询、`n` 新建会话、`Enter` attach；
-- Zero-Box 无边框卡片墙：表面分层 + 左脊柱（选中 `▌` / 活跃 `▏`），活跃绿点带 1.5s 余晖衰减与"刚完成"琥珀提醒；
-- 顶栏精简统计（`N 终端 · ● N 活跃`）与时钟，多页时显示页码；
-- 卡片实时显示终端底部最新行，保留原始 ANSI 颜色；
-- `Space` 无损窥视：满宽原尺寸显示、视口滑槽、边缘渐隐、`[ ]` 快速切卡；
-- 异常提示用底栏右侧局部胶囊 Toast，不整行刷屏；
-- 跨会话 `Enter` 瞬移与焦点记忆；
-- 支持 `resize-pane -Z` 缩放窗口，仍枚举所有隐藏后台 Pane；
-- 多客户端各自独立开关，互不干扰；
-- 终端被销毁后网格自动重排，窥视中的终端销毁时退回网格并提示。
-
-## 实现
-
-| 文件 | 职责 |
-| --- | --- |
-| `cmd-overview.c` | 注册 `overview` 命令，经原生 `popup_display()` 拉起覆盖层 |
-| `overview-tui.c` | 采样、布局、分页、状态机、键鼠处理与绘制 |
-| `overview-ansi.c` | `capture-pane -e` 输出解析、宽字符画布、差分终端渲染 |
-| `overview-keys.c` | UTF-8 / CSI / SGR 鼠标 / Alt 按键解码 |
-| `overview.h` | 内部接口 |
-
-覆盖层以 `tmux --overview-tui` 隐藏模式运行，通过自身只读子命令（`list-panes`、`capture-pane`、`list-clients`）采样，不改写 Server 状态，退出即销毁全部状态。
-
-## 测试
-
-```bash
-pip install pyte
-scripts/build-tmux.sh
-tests/run_integration.sh
-# 或指定二进制
-TMUX_BIN=/usr/local/bin/tmux tests/run_integration.sh
-```
-
-集成测试用真实 PTY 端到端覆盖 9 个场景：开关零侵入、CLI 非阻塞拉起、活跃检测与无损窥视、跨会话跳转 / 焦点记忆 / Zoom 穿透、终端销毁重排与提示、分页与数字键、鼠标、多客户端隔离、`@overview-*` 配置。缺少 `/dev/ptmx` 的容器会自动在私有 devpts 命名空间中运行。
-
-## 许可证
-
-本项目以 [MIT](LICENSE) 许可发布。补丁基于上游 [tmux 3.8a](https://github.com/tmux/tmux)（BSD-2-Clause / BSD-3-Clause / ISC），上游代码版权归其作者所有。
+`/usr/local/bin` 在 PATH 中优先于 `/usr/bin`；不想装到系统，也可以直接用 `.build/tmux-3.8a/tmux`。运行集成测试：`pip install pyte && tests/run_integration.sh`。

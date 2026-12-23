@@ -122,6 +122,11 @@ class TmuxTestServer:
             shutil.rmtree(self.tmpdir, ignore_errors=True)
         except Exception:
             pass
+        socket_dir = os.path.join(os.environ.get("TMUX_TMPDIR") or "/tmp", f"tmux-{os.getuid()}")
+        try:
+            os.unlink(os.path.join(socket_dir, self.socket))
+        except OSError:
+            pass
 
 
 class TmuxTerminal:

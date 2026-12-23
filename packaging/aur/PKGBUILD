@@ -2,7 +2,9 @@
 #
 # tmux 3.8a with the overview patch: a native `overview` command (an overlay
 # on the client's view stack) that shows a live, read-only wall of every pane
-# without touching pane geometry or native behaviour.
+# without touching pane geometry or native behaviour, and a `wait-pane`
+# command that blocks until a pane matches a regex, settles or exits, so
+# scripts and AI agents do not have to guess sleep times (tmux wait-pane -h).
 #
 # The installed command is /usr/bin/tmux and reports `tmux 3.8a-overview`,
 # so it stays drop-in compatible with stock tmux for agents and scripts.
@@ -14,8 +16,8 @@
 
 pkgname=tmux-overview
 pkgver=3.8a.overview
-pkgrel=1
-pkgdesc='tmux 3.8a with the native overview dashboard overlay'
+pkgrel=3
+pkgdesc='tmux 3.8a with the native overview dashboard overlay and wait-pane command'
 url='https://github.com/xw-27/agent-tmux'
 arch=('x86_64' 'aarch64')
 license=('ISC')
@@ -26,7 +28,7 @@ makedepends=('git' 'systemd')
 source=("git+https://github.com/tmux/tmux.git#tag=3.8a"
         "tmux-3.8a-overview.patch")
 sha256sums=('SKIP'
-            '4ad011b5c12ada6d3b03e97e372e47b326b6fd822617ab00679b11533941b9bd')
+            'c82a37896666d7b779a12cd8354b5e00ea743e0ffac4a1e59c741239aa49070f')
 
 prepare() {
   cd tmux

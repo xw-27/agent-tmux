@@ -1,10 +1,13 @@
 import os
 import re
+import shlex
+import subprocess
 import time
 import unittest
 
 from ptyharness import (
     DEFAULT_PREFIX,
+    TMUX_BIN,
     TmuxTerminal,
     TmuxTestServer,
     card_labels,
@@ -491,6 +494,98 @@ class ConfigTests(IntegrationBase):
         # Toggle key inside the overlay follows @overview-key too.
         term.send_keys(PREFIX, b"x")
         term.wait_no_text("监控总览")
+
+
+class WaitPaneTests(IntegrationBase):
+    def shell(self, name="w"):
+        self.server.tmux(
+            "new-session", "-d", "-s", name, "-x", "100", "-y", "20",
+            "env PS1='$ ' bash --norc --noprofile",
+        )
+        r = self.server.tmux("wait-pane", "-t", name, "-m", r"^\$ ?$", "-T", "5000")
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_help_needs_no_server(self):
+        for flag in ("-h", "--help"):
+            r = self.server.tmux("wait-pane", flag)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("usage: tmux wait-pane", r.stdout)
+            self.assertIn("timeout   2", r.stdout)
+            self.assertIn("send-keys", r.stdout)
+        self.assertNotEqual(self.server.tmux("list-sessions").returncode, 0)
+
+    def test_errors_and_timeout(self):
+        self.shell()
+        r = self.server.tmux("wait-pane", "-t", "w")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("wait-pane -h", r.stderr)
+        r = self.server.tmux("wait-pane", "-t", "w", "-m", "(")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("bad regex", r.stderr)
+        start = time.monotonic()
+        r = self.server.tmux("wait-pane", "-t", "w", "-m", "NEVER", "-T", "300")
+        self.assertEqual((r.returncode, r.stdout.strip()), (2, "timeout"))
+        self.assertLess(time.monotonic() - start, 2.0)
+
+    def test_send_and_match_in_one_sequence(self):
+        self.shell()
+        start = time.monotonic()
+        r = self.server.tmux(
+            "send-keys", "-t", "w", "sleep 0.6; echo DONE-$((6*7))", "Enter", ";",
+            "wait-pane", "-t", "w", "-m", "^DONE-42$", "-T", "5000",
+            "-F", "#{wait_reason}|#{wait_match}", "-l", "2",
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "match|DONE-42")
+        self.assertEqual(lines[1:], ["DONE-42", "$"])
+        self.assertGreater(elapsed, 0.5)
+        self.assertLess(elapsed, 2.5)
+
+    def test_busy_marker_holds_off_stable(self):
+        self.shell()
+        start = time.monotonic()
+        r = self.server.tmux(
+            "send-keys", "-t", "w",
+            "clear; echo 'Working... esc to interrupt'; sleep 1.2; clear; echo answer-ready",
+            "Enter", ";",
+            "wait-pane", "-t", "w", "-c", "-s", "400", "-b", "esc to interrupt",
+            "-T", "6000", "-l", "2",
+        )
+        elapsed = time.monotonic() - start
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["stable", "answer-ready", "$"])
+        self.assertGreater(elapsed, 1.4)
+
+    def test_ignored_lines_do_not_count_as_changes(self):
+        s = self.server
+        s.tmux(
+            "new-session", "-d", "-s", "clock", "-x", "80", "-y", "10",
+            'while :; do printf "\\rclock %s" "$(date +%s%N)"; sleep 0.05; done',
+        )
+        r = s.tmux("wait-pane", "-t", "clock", "-s", "400", "-T", "1200")
+        self.assertEqual(r.returncode, 2)
+        r = s.tmux("wait-pane", "-t", "clock", "-s", "400", "-i", "^clock", "-T", "3000")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "stable"))
+
+    def test_exit_status_and_closed_pane(self):
+        s = self.server
+        self.shell()
+        for code in (0, 7, 42):
+            r = s.tmux(
+                "new-window", "-d", "-n", f"job{code}", f"sleep 0.2; exit {code}", ";",
+                "wait-pane", "-t", f"job{code}", "-x", "-T", "5000",
+                "-F", "#{wait_reason} #{wait_exit_status}",
+            )
+            self.assertEqual((r.returncode, r.stdout.strip()), (0, f"exited {code}"))
+        s.tmux("new-window", "-d", "-n", "victim", "sleep 30")
+        killer = subprocess.Popen(
+            ["sh", "-c", f"sleep 0.4; exec {shlex.quote(TMUX_BIN)} -L {s.socket} kill-window -t victim"]
+        )
+        r = s.tmux("wait-pane", "-t", "victim", "-m", "NEVER", "-T", "5000")
+        killer.wait()
+        self.assertEqual((r.returncode, r.stdout.strip()), (3, "exited"))
 
 
 if __name__ == "__main__":
