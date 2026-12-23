@@ -587,6 +587,87 @@ class WaitPaneTests(IntegrationBase):
         killer.wait()
         self.assertEqual((r.returncode, r.stdout.strip()), (3, "exited"))
 
+    def test_gone_waits_for_a_line_to_disappear(self):
+        s = self.server
+        self.shell()
+        r = s.tmux(
+            "send-keys", "-t", "w", "q=Contin; printf \"${q}ue? \"; read x; clear", "Enter", ";",
+            "wait-pane", "-t", "w", "-m", r"^Continue\?$", "-T", "5000",
+        )
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "match"))
+        r = s.tmux("wait-pane", "-t", "w", "-M", r"Continue\?", "-T", "400")
+        self.assertEqual((r.returncode, r.stdout.strip()), (2, "timeout"))
+        r = s.tmux(
+            "send-keys", "-t", "w", "y", "Enter", ";",
+            "wait-pane", "-t", "w", "-M", r"Continue\?", "-T", "5000",
+        )
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "gone"))
+
+    def test_prompt_marker_interrupts_any_wait(self):
+        s = self.server
+        self.shell()
+        s.tmux("set", "-p", "-t", "w", "@wait-prompt", r"Allow\? \[y/n\]")
+        r = s.tmux(
+            "send-keys", "-t", "w", "sleep 0.3; a=Allo; printf \"${a}w? [y/n] \"; read x", "Enter", ";",
+            "wait-pane", "-t", "w", "-m", "NEVER", "-T", "5000", "-F", "#{wait_reason}|#{wait_match}",
+        )
+        self.assertEqual((r.returncode, r.stdout.strip()), (4, "prompt|Allow? [y/n]"))
+        # A prompt already on screen only counts once the screen changes.
+        r = s.tmux("wait-pane", "-t", "w", "-s", "300", "-T", "3000")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "stable"))
+        r = s.tmux("wait-pane", "-t", "w", "-p", "", "-m", "NEVER", "-T", "300")
+        self.assertEqual(r.returncode, 2)
+        s.tmux("set", "-p", "-t", "w", "@wait-prompt", "(")
+        r = s.tmux("wait-pane", "-t", "w", "-s", "100")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("@wait-prompt: bad regex", r.stderr)
+
+    def test_busy_marker_from_pane_option(self):
+        s = self.server
+        self.shell()
+        s.tmux("set", "-p", "-t", "w", "@wait-busy", "esc to interrupt")
+        start = time.monotonic()
+        r = s.tmux(
+            "send-keys", "-t", "w",
+            "clear; echo 'Working... esc to interrupt'; sleep 1.2; clear; echo answer-ready",
+            "Enter", ";",
+            "wait-pane", "-t", "w", "-c", "-s", "400", "-T", "6000", "-l", "2",
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["stable", "answer-ready", "$"])
+        self.assertGreater(time.monotonic() - start, 1.4)
+
+    def test_multiple_targets(self):
+        s = self.server
+        self.shell("a")
+        self.shell("b")
+        pane_b = s.out("display", "-p", "-t", "b", "#{pane_id}").strip()
+        r = s.tmux(
+            "send-keys", "-t", "b", "sleep 0.3; echo B-DONE", "Enter", ";",
+            "wait-pane", "-t", "a,b", "-m", "^B-DONE$", "-T", "5000",
+        )
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, f"match {pane_b}"))
+        r = s.tmux("wait-pane", "-t", "a,nosuch", "-s", "100")
+        self.assertEqual(r.returncode, 1)
+
+    def test_match_and_tail_reach_scrolled_lines(self):
+        s = self.server
+        s.tmux(
+            "new-session", "-d", "-s", "w", "-x", "60", "-y", "10",
+            "env PS1='$ ' bash --norc --noprofile",
+        )
+        s.tmux("wait-pane", "-t", "w", "-m", r"^\$ ?$", "-T", "5000")
+        r = s.tmux(
+            "send-keys", "-t", "w", "echo MARK-1; seq 1 50", "Enter", ";",
+            "wait-pane", "-t", "w", "-m", "^MARK-1$", "-T", "3000",
+        )
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "match"))
+        r = s.tmux("wait-pane", "-t", "w", "-s", "200", "-T", "3000", "-l", "25")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = r.stdout.splitlines()
+        self.assertEqual(lines[0], "stable")
+        self.assertEqual(lines[1:], [str(n) for n in range(27, 51)] + ["$"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

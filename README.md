@@ -33,17 +33,25 @@ bind-key -n M-g overview   # Alt + g
 
 ### `wait-pane`：给脚本和 AI 用的阻塞等待
 
-通过 tmux 驱动交互程序时，`send-keys` 发完就返回，原本只能猜一个 `sleep` 时长再 `capture-pane`。`wait-pane` 会一直阻塞，直到下面任一条件满足：屏幕出现匹配的行（`-m`）、文字在指定时间内不再变化（`-s`）、进程退出（`-x`）或超时（`-T`）。返回时可以附带屏幕最后几行（`-l`）。
+通过 tmux 驱动交互程序（shell、REPL、TUI、其他 CLI agent）时，`send-keys` 发完就返回，原本只能猜一个 `sleep` 时长再 `capture-pane`。`wait-pane` 会一直阻塞，直到下面任一条件满足：出现匹配的行（`-m`，包括刚滚出屏幕的行）、匹配的行消失（`-M`）、文字在指定时间内不再变化（`-s`）、进程退出（`-x`）或超时（`-T`）。返回时可以附带最后几行输出（`-l`，可深入滚动历史）。
 
 ```bash
 # 发送和等待写在同一条命令序列里，在 server 内连续执行，不会漏掉发送后立刻出现的输出
-tmux send-keys -t ai '修复这个测试' Enter \; \
-    wait-pane -t ai -c -s 2000 -b 'esc to interrupt' -l 40 -T 900000
+tmux send-keys -t job 'make test' Enter \; \
+    wait-pane -t job -c -s 2000 -l 40 -T 600000
+
+# 程序的"忙碌"和"提问"标记只需记在 pane 上一次，之后每次等待自动生效
+tmux set -p -t job @wait-busy   'regex for the busy line'
+tmux set -p -t job @wait-prompt 'regex for questions'
+
+# 同时等待多个 pane，谁先需要处理就返回谁
+tmux wait-pane -t job-a,job-b -c -s 3000 -l 30 -T 900000   # 输出如 "stable %12"
 ```
 
-- `-b` 指定"忙碌"标记（如 spinner 所在行），只要它还在屏幕上就不判定为稳定；`-i` 忽略时钟这类一直在跳的行；
-- `-c` 只在屏幕首次变化后才开始判断，避免已经显示在屏幕上的提示符被立刻匹配；
-- 退出码：`0` 条件满足，`1` 参数错误或找不到 pane，`2` 超时，`3` 未指定 `-x` 时进程退出或 pane 被关闭；
+- `@wait-busy`（或 `-b`）匹配的行还在屏幕上时，不判定为稳定；`-i` 忽略时钟这类一直在跳的行；
+- `@wait-prompt`（或 `-p`）匹配的行出现时，任何等待都会立即以 `prompt` 结束，确认对话框不会被当成"已完成"而漏掉；
+- `-c` 只在屏幕首次变化后才开始判断，避免已经显示在屏幕上的内容被立刻匹配；
+- 退出码：`0` 条件满足，`1` 参数错误或找不到 pane，`2` 超时，`3` 未指定 `-x` 时进程退出或 pane 被关闭，`4` 程序在提问；
 - `-x` 能拿到进程的真实退出码（`#{wait_exit_status}`），即使 pane 在进程退出后自动关闭也一样。
 
 完整说明、格式变量和示例：`tmux wait-pane -h`（不需要启动 tmux server）。
@@ -78,3 +86,12 @@ sudo install -Dm755 .build/tmux-3.8a/tmux /usr/local/bin/tmux
 ```
 
 `/usr/local/bin` 在 PATH 中优先于 `/usr/bin`；不想装到系统，也可以直接用 `.build/tmux-3.8a/tmux`。运行集成测试：`pip install pyte && tests/run_integration.sh`。
+
+### Agent Skill（可选）
+
+[`skills/agent-tmux/`](skills/agent-tmux/SKILL.md) 是标准格式的 Agent Skill，教 AI 如何在 tmux 里驱动 CLI 程序并用 `wait-pane` 等待。需要先装好上面的 tmux。安装方式自选：
+
+```bash
+npx skills add xw-27/agent-tmux               # 用 skills CLI 安装，之后 npx skills update 更新
+cp -r skills/agent-tmux <你的 skills 目录>/    # 或直接复制
+```

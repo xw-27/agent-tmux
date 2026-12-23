@@ -238,11 +238,11 @@ index 0000000..b1502fb
 +}
 diff --git a/cmd-wait-pane.c b/cmd-wait-pane.c
 new file mode 100644
-index 0000000..f40f655
+index 0000000..2ab359f
 --- /dev/null
 +++ b/cmd-wait-pane.c
-@@ -0,0 +1,545 @@
-+/* cmd-wait-pane.c - block until a pane matches, settles or exits. */
+@@ -0,0 +1,860 @@
++/* cmd-wait-pane.c - block until panes match, settle, prompt or exit. */
 +
 +#include <sys/types.h>
 +#include <sys/wait.h>
@@ -256,9 +256,13 @@ index 0000000..f40f655
 +
 +#define WAIT_PANE_TICK		50
 +#define WAIT_PANE_STATUS_GRACE	1000
++#define WAIT_PANE_MAX_TARGETS	64
 +
 +#define WAIT_PANE_EXIT_TIMEOUT	2
 +#define WAIT_PANE_EXIT_EXITED	3
++#define WAIT_PANE_EXIT_PROMPT	4
++
++#define WAIT_PANE_STRING_FLAGS (GRID_STRING_EMPTY_CELLS|GRID_STRING_TRIM_SPACES)
 +
 +static enum cmd_retval	cmd_wait_pane_exec(struct cmd *, struct cmdq_item *);
 +
@@ -266,12 +270,10 @@ index 0000000..f40f655
 +	.name = "wait-pane",
 +	.alias = "waitp",
 +
-+	.args = { "b:cF:hi:l:m:s:t:T:x", 0, 0, NULL },
++	.args = { "b:cF:hi:l:m:M:p:s:t:T:x", 0, 0, NULL },
 +	.usage = "[-chx] [-b busy-regex] [-F format] [-i ignore-regex] "
-+		 "[-l lines] [-m regex] [-s stable-ms] [-T timeout-ms] "
-+		 CMD_TARGET_PANE_USAGE,
-+
-+	.target = { 't', CMD_FIND_PANE, 0 },
++		 "[-l lines] [-m regex] [-M regex] [-p prompt-regex] "
++		 "[-s stable-ms] [-T timeout-ms] [-t target-pane[,target-pane]]",
 +
 +	.flags = 0,
 +	.exec = cmd_wait_pane_exec
@@ -279,80 +281,142 @@ index 0000000..f40f655
 +
 +static const char *cmd_wait_pane_help_text[] = {
 +"usage: tmux wait-pane [-chx] [-b busy-regex] [-F format] [-i ignore-regex]",
-+"                      [-l lines] [-m regex] [-s stable-ms] [-T timeout-ms]",
-+"                      [-t target-pane]",
++"                      [-l lines] [-m regex] [-M regex] [-p prompt-regex]",
++"                      [-s stable-ms] [-T timeout-ms]",
++"                      [-t target-pane[,target-pane...]]",
 +"",
-+"Block until something happens in a pane, then print one status line and",
-+"optionally the last lines of the screen. Meant for scripts and AI agents",
-+"that drive programs inside tmux and should not have to guess sleep times.",
++"Block until something happens in one or more panes, then print one status",
++"line and optionally the last lines of output. Made for scripts and agents",
++"that drive interactive programs in tmux and should not guess sleep times.",
 +"",
-+"Conditions (give at least one of -m, -s, -x; the first one met wins):",
-+"  -m regex      a visible line matches the extended regular expression",
++"Lines are plain text without colours and with trailing spaces removed.",
++"",
++"Conditions (give at least one of -m, -M, -s, -x; the first one met wins):",
++"  -m regex      a line matches the extended regular expression; lines that",
++"                scrolled off the screen since the last check are included",
++"  -M regex      no visible line matches any more (a dialog closed, an",
++"                input line was cleared, a busy line went away)",
 +"  -s ms         the visible text has not changed for ms milliseconds",
 +"  -x            the program running in the pane exits",
 +"  -T ms         give up after ms milliseconds (default: wait forever)",
 +"",
++"Always active:",
++"  -p regex      prompt marker: a visible line matching it means the program",
++"                is asking for input, and ends any wait with reason prompt.",
++"                A prompt already on screen when the wait starts only counts",
++"                after the screen changes. Default: pane option @wait-prompt;",
++"                -p '' turns it off for this wait",
++"",
 +"Tuning:",
-+"  -b regex      busy marker: while any visible line matches, the pane is",
-+"                never considered stable (spinners, \"esc to interrupt\")",
-+"  -i regex      ignore matching lines when deciding whether the text",
-+"                changed (clocks, elapsed-time counters)",
-+"  -c            only check -m and -s after the text first changes, so a",
-+"                prompt that is already on screen does not match at once",
++"  -b regex      busy marker: while a visible line matches, the pane is never",
++"                stable. Default: pane option @wait-busy",
++"  -i regex      ignore matching lines when deciding whether the text changed",
++"                (clocks, elapsed-time counters)",
++"  -c            check -m, -M and -s only after the text first changes, so",
++"                what is already on screen does not count",
++"",
++"Targets:",
++"  -t pane,...   one or more panes separated by commas (default: the",
++"                current pane); the first pane that meets a condition wins",
 +"",
 +"Output:",
-+"  -F format     status line format, default \"#{wait_reason}\"; -F '' prints",
-+"                no status line. Extra format variables: wait_reason,",
-+"                wait_elapsed (ms), wait_match (the matched line) and",
-+"                wait_exit_status (empty if the program has not exited)",
-+"  -l lines      after the status line, print the last N non-blank lines",
-+"                of the screen",
-+"  -t pane       target pane (default: the current pane)",
++"  -F format     status line format, default \"#{wait_reason}\" for one pane",
++"                and \"#{wait_reason} #{wait_pane}\" for several; -F '' prints",
++"                no status line. Pane formats refer to the pane that ended the",
++"                wait. Extra variables: wait_reason, wait_pane (pane id),",
++"                wait_elapsed (ms), wait_match (the matched line),",
++"                wait_exit_status (empty unless the program exited)",
++"  -l lines      after the status line, print the last N non-blank lines of",
++"                that pane, reaching into the scrollback when needed",
 +"",
 +"Result (wait_reason and exit status):",
 +"  match     0   a line matched -m",
++"  gone      0   no visible line matches -M",
 +"  stable    0   -s was satisfied",
 +"  exited    0   the program exited and -x was given",
-+"  exited    3   the program exited (or the pane closed) without -x",
 +"  timeout   2   -T expired",
++"  exited    3   the program exited (or the pane closed) without -x",
++"  prompt    4   a line matched the prompt marker",
 +"  (error)   1   bad arguments or no such pane",
 +"",
-+"Send and wait in one go: commands joined with \\; run back to back inside",
-+"the server, so output produced right after send-keys cannot be missed:",
-+"  tmux send-keys -t build 'make test' Enter \\; \\",
-+"      wait-pane -t build -c -s 1500 -m '\\$ $' -l 30 -T 600000",
++"Pane options read by wait-pane, so markers are set once by whoever starts",
++"the program and every later wait uses them:",
++"  tmux set -p -t job @wait-busy   'regex for the busy indicator'",
++"  tmux set -p -t job @wait-prompt 'regex for confirmation questions'",
++"",
++"Commands joined with \\; run back to back inside the server, so output",
++"produced right after send-keys cannot be missed:",
++"  tmux send-keys -t job 'make test' Enter \\; \\",
++"      wait-pane -t job -c -s 1500 -l 30 -T 600000",
 +"",
 +"Examples:",
-+"  # interactive AI CLI: done once the busy marker is gone for 2s",
-+"  tmux send-keys -t ai 'fix the failing test' Enter \\; \\",
-+"      wait-pane -t ai -c -s 2000 -b 'esc to interrupt' -l 40 -T 900000",
++"  # press one key and wait for the screen to redraw before the next one",
++"  tmux send-keys -t job Down \\; wait-pane -t job -c -s 150 -T 2000 \\; \\",
++"      send-keys -t job Enter",
 +"",
-+"  # wait for a confirmation prompt to appear",
-+"  tmux wait-pane -t ai -m 'Do you trust|Allow .*\\?' -l 15 -T 60000",
++"  # wait until a dialog has closed",
++"  tmux wait-pane -t job -M 'Continue\\?' -T 5000",
 +"",
-+"  # wait for a command run in its own window and get its exit status",
-+"  tmux new-window -d -n job 'make -j8' \\; \\",
-+"      wait-pane -t job -x -F '#{wait_reason} #{wait_exit_status}' -l 20",
++"  # wait for whichever of two panes needs attention first",
++"  tmux wait-pane -t left,right -c -s 3000 -l 20",
++"",
++"  # run a command in its own window and get its exit status",
++"  tmux new-window -d -n build 'make -j8' \\; \\",
++"      wait-pane -t build -x -F '#{wait_reason} #{wait_exit_status}' -l 20",
 +NULL
 +};
 +
 +enum wait_pane_reason {
 +	WAIT_PANE_MATCH,
++	WAIT_PANE_GONE,
 +	WAIT_PANE_STABLE,
++	WAIT_PANE_PROMPT,
 +	WAIT_PANE_EXITED,
 +	WAIT_PANE_TIMEOUT
 +};
 +
++struct wait_target {
++	struct window_pane	*wp;
++
++	regex_t			 re_busy;
++	regex_t			 re_prompt;
++	int			 has_busy;
++	int			 has_prompt;
++
++	uint64_t		 generation;
++	u_int			 sx;
++	u_int			 sy;
++	u_int			 scroll_added;
++	u_int			 scroll_generation;
++
++	uint64_t		 baseline;
++	uint64_t		 hash;
++	uint64_t		 last_change;
++	uint64_t		 exited_at;
++	int			 changed;
++	int			 prompt_at_start;
++
++	int			 busy;
++	int			 present;
++	const char		*hit;
++	const char		*prompt;
++	char			*scrolled_hit;
++	char			**lines;
++	u_int			 nlines;
++};
++
 +struct wait_pane {
 +	struct cmdq_item	*item;
-+	struct window_pane	*wp;
 +	struct event		 timer;
 +
++	struct wait_target	*targets;
++	u_int			 ntargets;
++
 +	regex_t			 re_match;
-+	regex_t			 re_busy;
++	regex_t			 re_gone;
 +	regex_t			 re_ignore;
 +	int			 has_match;
-+	int			 has_busy;
++	int			 has_gone;
 +	int			 has_ignore;
 +
 +	int			 after_change;
@@ -361,34 +425,17 @@ index 0000000..f40f655
 +	uint64_t		 stable;
 +	uint64_t		 timeout;
 +	char			*format;
-+
 +	uint64_t		 start;
-+	uint64_t		 last_change;
-+	uint64_t		 exited_at;
-+	uint64_t		 baseline;
-+	uint64_t		 hash;
-+	int			 changed;
-+
-+	uint64_t		 generation;
-+	u_int			 sx;
-+	u_int			 sy;
-+	int			 busy;
-+	const char		*hit;
-+	char			**lines;
-+	u_int			 nlines;
-+	char			*matched;
 +
 +	TAILQ_ENTRY(wait_pane)	 entry;
 +};
 +static TAILQ_HEAD(, wait_pane) wait_panes = TAILQ_HEAD_INITIALIZER(wait_panes);
 +
-+static void	cmd_wait_pane_timer(int, short, void *);
-+
 +static int
 +cmd_wait_pane_wants_value(const char *arg)
 +{
 +	return (arg[0] == '-' && arg[1] != '\0' && arg[2] == '\0' &&
-+	    strchr("bFilmstT", arg[1]) != NULL);
++	    strchr("bFilmMpstT", arg[1]) != NULL);
 +}
 +
 +int
@@ -419,27 +466,78 @@ index 0000000..f40f655
 +		fprintf(f, "%s\n", cmd_wait_pane_help_text[i]);
 +}
 +
++static int
++cmd_wait_pane_regcomp(struct cmdq_item *item, regex_t *re, const char *what,
++    const char *pattern)
++{
++	char	errbuf[256];
++	int	error;
++
++	error = regcomp(re, pattern, REG_EXTENDED|REG_NOSUB);
++	if (error != 0) {
++		regerror(error, re, errbuf, sizeof errbuf);
++		cmdq_error(item, "%s: bad regex: %s", what, errbuf);
++		return (-1);
++	}
++	return (0);
++}
++
++static int
++cmd_wait_pane_line_matches(regex_t *re, const char *line)
++{
++	return (regexec(re, line, 0, NULL, 0) == 0);
++}
++
 +static void
-+cmd_wait_pane_free_lines(struct wait_pane *wpw)
++cmd_wait_pane_free_lines(struct wait_target *wt)
 +{
 +	u_int	i;
 +
-+	for (i = 0; i < wpw->nlines; i++)
-+		free(wpw->lines[i]);
-+	free(wpw->lines);
-+	wpw->lines = NULL;
-+	wpw->nlines = 0;
++	for (i = 0; i < wt->nlines; i++)
++		free(wt->lines[i]);
++	free(wt->lines);
++	wt->lines = NULL;
++	wt->nlines = 0;
++}
++
++/* Look for -m in lines that scrolled into the history since the last read. */
++static void
++cmd_wait_pane_scan_scrolled(struct wait_pane *wpw, struct wait_target *wt)
++{
++	struct screen	*s = &wt->wp->base;
++	struct grid	*gd = s->grid;
++	u_int		 n, y;
++	char		*line;
++
++	if (wpw->has_match && wt->scrolled_hit == NULL &&
++	    wt->scroll_generation == gd->scroll_generation &&
++	    wt->scroll_added != gd->scroll_added) {
++		n = gd->scroll_added - wt->scroll_added;
++		if (n > gd->hsize)
++			n = gd->hsize;
++		for (y = gd->hsize - n; y < gd->hsize; y++) {
++			line = grid_string_cells(gd, 0, y, gd->sx, NULL,
++			    WAIT_PANE_STRING_FLAGS, s);
++			if (cmd_wait_pane_line_matches(&wpw->re_match, line)) {
++				wt->scrolled_hit = line;
++				break;
++			}
++			free(line);
++		}
++	}
++	wt->scroll_added = gd->scroll_added;
++	wt->scroll_generation = gd->scroll_generation;
 +}
 +
 +/*
 + * Read the visible screen as plain text and return a hash of the lines not
-+ * matched by -i, noting whether a busy or match line is present. The screen
-+ * is only read again when the pane has produced output or changed size.
++ * matched by -i, noting which markers are present. The screen is only read
++ * again when the pane has produced output or changed size.
 + */
 +static uint64_t
-+cmd_wait_pane_read(struct wait_pane *wpw)
++cmd_wait_pane_read(struct wait_pane *wpw, struct wait_target *wt)
 +{
-+	struct window_pane	*wp = wpw->wp;
++	struct window_pane	*wp = wt->wp;
 +	struct screen		*s = &wp->base;
 +	struct grid		*gd = s->grid;
 +	u_int			 sx = screen_size_x(s), sy = screen_size_y(s);
@@ -448,30 +546,44 @@ index 0000000..f40f655
 +	const u_char		*cp;
 +	char			*line;
 +
-+	if (wpw->lines != NULL && wpw->generation == wp->output_generation &&
-+	    wpw->sx == sx && wpw->sy == sy)
-+		return (wpw->hash);
-+	wpw->generation = wp->output_generation;
-+	wpw->sx = sx;
-+	wpw->sy = sy;
++	if (wt->lines != NULL)
++		cmd_wait_pane_scan_scrolled(wpw, wt);
++	else {
++		wt->scroll_added = gd->scroll_added;
++		wt->scroll_generation = gd->scroll_generation;
++	}
 +
-+	cmd_wait_pane_free_lines(wpw);
-+	wpw->lines = xreallocarray(NULL, sy, sizeof *wpw->lines);
-+	wpw->busy = 0;
-+	wpw->hit = NULL;
++	if (wt->lines != NULL && wt->generation == wp->output_generation &&
++	    wt->sx == sx && wt->sy == sy)
++		return (wt->hash);
++	wt->generation = wp->output_generation;
++	wt->sx = sx;
++	wt->sy = sy;
++
++	cmd_wait_pane_free_lines(wt);
++	wt->lines = xreallocarray(NULL, sy, sizeof *wt->lines);
++	wt->busy = wt->present = 0;
++	wt->hit = wt->prompt = NULL;
 +
 +	for (y = 0; y < sy; y++) {
 +		line = grid_string_cells(gd, 0, gd->hsize + y, sx, NULL,
-+		    GRID_STRING_EMPTY_CELLS|GRID_STRING_TRIM_SPACES, s);
-+		wpw->lines[wpw->nlines++] = line;
++		    WAIT_PANE_STRING_FLAGS, s);
++		wt->lines[wt->nlines++] = line;
 +
-+		if (wpw->has_busy && regexec(&wpw->re_busy, line, 0, NULL, 0) == 0)
-+			wpw->busy = 1;
-+		if (wpw->has_match && wpw->hit == NULL &&
-+		    regexec(&wpw->re_match, line, 0, NULL, 0) == 0)
-+			wpw->hit = line;
++		if (wt->has_busy &&
++		    cmd_wait_pane_line_matches(&wt->re_busy, line))
++			wt->busy = 1;
++		if (wt->has_prompt && wt->prompt == NULL &&
++		    cmd_wait_pane_line_matches(&wt->re_prompt, line))
++			wt->prompt = line;
++		if (wpw->has_match && wt->hit == NULL &&
++		    cmd_wait_pane_line_matches(&wpw->re_match, line))
++			wt->hit = line;
++		if (wpw->has_gone &&
++		    cmd_wait_pane_line_matches(&wpw->re_gone, line))
++			wt->present = 1;
 +		if (wpw->has_ignore &&
-+		    regexec(&wpw->re_ignore, line, 0, NULL, 0) == 0)
++		    cmd_wait_pane_line_matches(&wpw->re_ignore, line))
 +			continue;
 +
 +		for (cp = (const u_char *)line; *cp != '\0'; cp++) {
@@ -490,8 +602,12 @@ index 0000000..f40f655
 +	switch (reason) {
 +	case WAIT_PANE_MATCH:
 +		return ("match");
++	case WAIT_PANE_GONE:
++		return ("gone");
 +	case WAIT_PANE_STABLE:
 +		return ("stable");
++	case WAIT_PANE_PROMPT:
++		return ("prompt");
 +	case WAIT_PANE_EXITED:
 +		return ("exited");
 +	case WAIT_PANE_TIMEOUT:
@@ -501,13 +617,12 @@ index 0000000..f40f655
 +}
 +
 +static void
-+cmd_wait_pane_release(struct wait_pane *wpw)
++cmd_wait_pane_release_target(struct wait_pane *wpw, struct wait_target *wt)
 +{
-+	struct window_pane	*wp = wpw->wp;
++	struct window_pane	*wp = wt->wp;
 +
-+	evtimer_del(&wpw->timer);
-+	TAILQ_REMOVE(&wait_panes, wpw, entry);
-+
++	if (wp == NULL)
++		return;
 +	if (wpw->want_exit) {
 +		wp->exit_waiters--;
 +		if (wp->exit_waiters == 0 && (~wp->flags & PANE_DESTROYED) &&
@@ -516,33 +631,118 @@ index 0000000..f40f655
 +	}
 +	window_pane_remove_ref(wp, __func__);
 +
++	if (wt->has_busy)
++		regfree(&wt->re_busy);
++	if (wt->has_prompt)
++		regfree(&wt->re_prompt);
++	cmd_wait_pane_free_lines(wt);
++	free(wt->scrolled_hit);
++}
++
++static void
++cmd_wait_pane_free(struct wait_pane *wpw)
++{
++	u_int	i;
++
++	for (i = 0; i < wpw->ntargets; i++)
++		cmd_wait_pane_release_target(wpw, &wpw->targets[i]);
++	free(wpw->targets);
 +	if (wpw->has_match)
 +		regfree(&wpw->re_match);
-+	if (wpw->has_busy)
-+		regfree(&wpw->re_busy);
++	if (wpw->has_gone)
++		regfree(&wpw->re_gone);
 +	if (wpw->has_ignore)
 +		regfree(&wpw->re_ignore);
-+	cmd_wait_pane_free_lines(wpw);
-+	free(wpw->matched);
 +	free(wpw->format);
 +	free(wpw);
 +}
 +
 +static void
-+cmd_wait_pane_finish(struct wait_pane *wpw, enum wait_pane_reason reason)
++cmd_wait_pane_release(struct wait_pane *wpw)
++{
++	evtimer_del(&wpw->timer);
++	TAILQ_REMOVE(&wait_panes, wpw, entry);
++	cmd_wait_pane_free(wpw);
++}
++
++static int
++cmd_wait_pane_blank(const char *line)
++{
++	return (*line == '\0');
++}
++
++/* Print the last lines of a pane, reaching into the history if needed. */
++static void
++cmd_wait_pane_print_tail(struct wait_pane *wpw, struct wait_target *wt)
++{
++	struct window_pane	*wp = wt->wp;
++	struct screen		*s = &wp->base;
++	struct grid		*gd = s->grid;
++	char			**out;
++	u_int			 n = 0, y, i, first, last;
++	char			*line;
++
++	if (wpw->tail == 0)
++		return;
++
++	if (wp->flags & PANE_DESTROYED) {
++		last = wt->nlines;
++		while (last > 0 && cmd_wait_pane_blank(wt->lines[last - 1]))
++			last--;
++		first = (last > wpw->tail) ? last - wpw->tail : 0;
++		for (; first < last; first++)
++			cmdq_print(wpw->item, "%s", wt->lines[first]);
++		return;
++	}
++
++	out = xreallocarray(NULL, wpw->tail, sizeof *out);
++	y = gd->hsize + gd->sy;
++	while (y > 0 && n < wpw->tail) {
++		y--;
++		line = grid_string_cells(gd, 0, y, gd->sx, NULL,
++		    WAIT_PANE_STRING_FLAGS, s);
++		if (n == 0 && cmd_wait_pane_blank(line)) {
++			free(line);
++			continue;
++		}
++		out[n++] = line;
++	}
++	for (i = n; i > 0; i--) {
++		cmdq_print(wpw->item, "%s", out[i - 1]);
++		free(out[i - 1]);
++	}
++	free(out);
++}
++
++static void
++cmd_wait_pane_finish(struct wait_pane *wpw, enum wait_pane_reason reason,
++    struct wait_target *wt, const char *matched)
 +{
 +	struct cmdq_item	*item = wpw->item;
 +	struct client		*c = cmdq_get_client(item);
-+	struct window_pane	*wp = wpw->wp;
++	struct window_pane	*wp;
 +	struct format_tree	*ft;
 +	char			*expanded;
-+	u_int			 first, last;
 +	int			 retval = 0;
 +
-+	if (reason == WAIT_PANE_TIMEOUT)
++	if (wt == NULL)
++		wt = &wpw->targets[0];
++	wp = wt->wp;
++
++	switch (reason) {
++	case WAIT_PANE_TIMEOUT:
 +		retval = WAIT_PANE_EXIT_TIMEOUT;
-+	else if (reason == WAIT_PANE_EXITED && !wpw->want_exit)
-+		retval = WAIT_PANE_EXIT_EXITED;
++		break;
++	case WAIT_PANE_PROMPT:
++		retval = WAIT_PANE_EXIT_PROMPT;
++		break;
++	case WAIT_PANE_EXITED:
++		if (!wpw->want_exit)
++			retval = WAIT_PANE_EXIT_EXITED;
++		break;
++	default:
++		break;
++	}
 +
 +	if (*wpw->format != '\0') {
 +		ft = format_create(c, item, FORMAT_NONE, 0);
@@ -550,10 +750,11 @@ index 0000000..f40f655
 +			format_defaults(ft, NULL, NULL, NULL, wp);
 +		format_add(ft, "wait_reason", "%s",
 +		    cmd_wait_pane_reason_name(reason));
++		format_add(ft, "wait_pane", "%%%u", wp->id);
 +		format_add(ft, "wait_elapsed", "%llu",
 +		    (unsigned long long)(get_timer() - wpw->start));
 +		format_add(ft, "wait_match", "%s",
-+		    wpw->matched != NULL ? wpw->matched : "");
++		    matched != NULL ? matched : "");
 +		if ((wp->flags & PANE_STATUSREADY) && WIFEXITED(wp->status))
 +			format_add(ft, "wait_exit_status", "%d",
 +			    WEXITSTATUS(wp->status));
@@ -568,15 +769,7 @@ index 0000000..f40f655
 +		free(expanded);
 +		format_free(ft);
 +	}
-+
-+	if (wpw->tail != 0 && wpw->nlines != 0) {
-+		last = wpw->nlines;
-+		while (last > 0 && *wpw->lines[last - 1] == '\0')
-+			last--;
-+		first = (last > wpw->tail) ? last - wpw->tail : 0;
-+		for (; first < last; first++)
-+			cmdq_print(item, "%s", wpw->lines[first]);
-+	}
++	cmd_wait_pane_print_tail(wpw, wt);
 +
 +	if (c != NULL)
 +		c->retval = retval;
@@ -584,74 +777,84 @@ index 0000000..f40f655
 +	cmd_wait_pane_release(wpw);
 +}
 +
-+static void
-+cmd_wait_pane_check(struct wait_pane *wpw)
++/* Check one target; returns 1 if the wait finished. */
++static int
++cmd_wait_pane_check_target(struct wait_pane *wpw, struct wait_target *wt,
++    uint64_t now)
 +{
-+	struct window_pane	*wp = wpw->wp;
-+	struct timeval		 tv = { 0, WAIT_PANE_TICK * 1000 };
-+	uint64_t		 now = get_timer(), hash;
-+	int			 armed, exited;
++	struct window_pane	*wp = wt->wp;
++	uint64_t		 hash;
++	int			 armed;
++	char			*hit;
 +
 +	if (~wp->flags & PANE_DESTROYED) {
-+		hash = cmd_wait_pane_read(wpw);
-+		if (hash != wpw->hash || wpw->busy) {
-+			wpw->hash = hash;
-+			wpw->last_change = now;
++		hash = cmd_wait_pane_read(wpw, wt);
++		if (hash != wt->hash || wt->busy) {
++			wt->hash = hash;
++			wt->last_change = now;
 +		}
-+		if (hash != wpw->baseline)
-+			wpw->changed = 1;
-+		armed = (!wpw->after_change || wpw->changed);
++		if (hash != wt->baseline)
++			wt->changed = 1;
++		armed = (!wpw->after_change || wt->changed);
 +
-+		if (armed && wpw->hit != NULL) {
-+			wpw->matched = xstrdup(wpw->hit);
-+			cmd_wait_pane_finish(wpw, WAIT_PANE_MATCH);
-+			return;
++		if (wt->scrolled_hit != NULL && !armed) {
++			free(wt->scrolled_hit);
++			wt->scrolled_hit = NULL;
++		}
++		if (armed && (wt->scrolled_hit != NULL || wt->hit != NULL)) {
++			hit = xstrdup(wt->scrolled_hit != NULL ?
++			    wt->scrolled_hit : wt->hit);
++			cmd_wait_pane_finish(wpw, WAIT_PANE_MATCH, wt, hit);
++			free(hit);
++			return (1);
++		}
++		if (wt->prompt != NULL &&
++		    (!wt->prompt_at_start || wt->changed)) {
++			hit = xstrdup(wt->prompt);
++			cmd_wait_pane_finish(wpw, WAIT_PANE_PROMPT, wt, hit);
++			free(hit);
++			return (1);
++		}
++		if (armed && wpw->has_gone && !wt->present) {
++			cmd_wait_pane_finish(wpw, WAIT_PANE_GONE, wt, NULL);
++			return (1);
 +		}
 +		if (armed && wpw->stable != 0 &&
-+		    now - wpw->last_change >= wpw->stable) {
-+			cmd_wait_pane_finish(wpw, WAIT_PANE_STABLE);
-+			return;
++		    now - wt->last_change >= wpw->stable) {
++			cmd_wait_pane_finish(wpw, WAIT_PANE_STABLE, wt, NULL);
++			return (1);
 +		}
 +	}
 +
-+	exited = ((wp->flags & PANE_DESTROYED) || window_pane_exited(wp));
-+	if (exited) {
-+		if (wpw->exited_at == 0)
-+			wpw->exited_at = now;
++	if ((wp->flags & PANE_DESTROYED) || window_pane_exited(wp)) {
++		if (wt->exited_at == 0)
++			wt->exited_at = now;
 +		if ((wp->flags & (PANE_STATUSREADY|PANE_DESTROYED)) ||
-+		    now - wpw->exited_at >= WAIT_PANE_STATUS_GRACE) {
-+			cmd_wait_pane_finish(wpw, WAIT_PANE_EXITED);
-+			return;
++		    now - wt->exited_at >= WAIT_PANE_STATUS_GRACE) {
++			cmd_wait_pane_finish(wpw, WAIT_PANE_EXITED, wt, NULL);
++			return (1);
 +		}
 +	}
-+
-+	if (wpw->timeout != 0 && now - wpw->start >= wpw->timeout) {
-+		cmd_wait_pane_finish(wpw, WAIT_PANE_TIMEOUT);
-+		return;
-+	}
-+	evtimer_add(&wpw->timer, &tv);
++	return (0);
 +}
 +
 +static void
 +cmd_wait_pane_timer(__unused int fd, __unused short events, void *data)
 +{
-+	cmd_wait_pane_check(data);
-+}
++	struct wait_pane	*wpw = data;
++	struct timeval		 tv = { 0, WAIT_PANE_TICK * 1000 };
++	uint64_t		 now = get_timer();
++	u_int			 i;
 +
-+static int
-+cmd_wait_pane_regcomp(struct cmdq_item *item, regex_t *re, const char *flag,
-+    const char *pattern)
-+{
-+	char	errbuf[256];
-+	int	error;
-+
-+	error = regcomp(re, pattern, REG_EXTENDED|REG_NOSUB);
-+	if (error != 0) {
-+		regerror(error, re, errbuf, sizeof errbuf);
-+		cmdq_error(item, "%s: bad regex: %s", flag, errbuf);
-+		return (-1);
++	for (i = 0; i < wpw->ntargets; i++) {
++		if (cmd_wait_pane_check_target(wpw, &wpw->targets[i], now))
++			return;
 +	}
-+	return (0);
++	if (wpw->timeout != 0 && now - wpw->start >= wpw->timeout) {
++		cmd_wait_pane_finish(wpw, WAIT_PANE_TIMEOUT, NULL, NULL);
++		return;
++	}
++	evtimer_add(&wpw->timer, &tv);
 +}
 +
 +static uint64_t
@@ -661,7 +864,7 @@ index 0000000..f40f655
 +	char		*cause;
 +	long long	 n;
 +
-+	if (!args_has(args, flag))
++	if (*failed || !args_has(args, flag))
 +		return (0);
 +	n = args_strtonum(args, flag, 1, 86400000LL * 365, &cause);
 +	if (cause != NULL) {
@@ -673,12 +876,137 @@ index 0000000..f40f655
 +	return ((uint64_t)n);
 +}
 +
++/* Value of a pane option, or NULL if unset or empty. */
++static char *
++cmd_wait_pane_option(struct window_pane *wp, const char *name)
++{
++	struct options_entry	*o;
++	char			*value;
++
++	o = options_get(wp->options, name);
++	if (o == NULL)
++		return (NULL);
++	value = options_to_string(o, NULL, 0);
++	if (value != NULL && *value == '\0') {
++		free(value);
++		value = NULL;
++	}
++	return (value);
++}
++
++/* Compile a marker from a flag, falling back to a pane option. */
++static int
++cmd_wait_pane_marker(struct cmdq_item *item, struct args *args, u_char flag,
++    struct window_pane *wp, const char *option, regex_t *re, int *has)
++{
++	char	*value, what[64];
++	int	 error;
++
++	*has = 0;
++	if (args_has(args, flag)) {
++		if (*args_get(args, flag) == '\0')
++			return (0);
++		xsnprintf(what, sizeof what, "-%c", flag);
++		if (cmd_wait_pane_regcomp(item, re, what,
++		    args_get(args, flag)) != 0)
++			return (-1);
++		*has = 1;
++		return (0);
++	}
++	if ((value = cmd_wait_pane_option(wp, option)) == NULL)
++		return (0);
++	xsnprintf(what, sizeof what, "%%%u %s", wp->id, option);
++	error = cmd_wait_pane_regcomp(item, re, what, value);
++	free(value);
++	if (error != 0)
++		return (-1);
++	*has = 1;
++	return (0);
++}
++
++static int
++cmd_wait_pane_add_target(struct cmdq_item *item, struct args *args,
++    struct wait_pane *wpw, const char *target)
++{
++	struct cmd_find_state	 fs;
++	struct wait_target	*wt;
++
++	if (wpw->ntargets == WAIT_PANE_MAX_TARGETS) {
++		cmdq_error(item, "too many target panes (maximum %d)",
++		    WAIT_PANE_MAX_TARGETS);
++		return (-1);
++	}
++	if (cmd_find_target(&fs, item, target, CMD_FIND_PANE, 0) != 0)
++		return (-1);
++
++	wpw->targets = xreallocarray(wpw->targets, wpw->ntargets + 1,
++	    sizeof *wpw->targets);
++	wt = &wpw->targets[wpw->ntargets];
++	memset(wt, 0, sizeof *wt);
++
++	if (cmd_wait_pane_marker(item, args, 'b', fs.wp, "@wait-busy",
++	    &wt->re_busy, &wt->has_busy) != 0)
++		return (-1);
++	if (cmd_wait_pane_marker(item, args, 'p', fs.wp, "@wait-prompt",
++	    &wt->re_prompt, &wt->has_prompt) != 0) {
++		if (wt->has_busy)
++			regfree(&wt->re_busy);
++		return (-1);
++	}
++
++	wt->wp = fs.wp;
++	window_pane_add_ref(wt->wp, __func__);
++	if (wpw->want_exit)
++		wt->wp->exit_waiters++;
++	wpw->ntargets++;
++	return (0);
++}
++
++static int
++cmd_wait_pane_targets(struct cmdq_item *item, struct args *args,
++    struct wait_pane *wpw)
++{
++	char	*copy, *next, *target;
++	int	 error = 0;
++
++	if (!args_has(args, 't'))
++		return (cmd_wait_pane_add_target(item, args, wpw, NULL));
++
++	copy = next = xstrdup(args_get(args, 't'));
++	while (error == 0 && (target = strsep(&next, ",")) != NULL) {
++		if (*target == '\0')
++			continue;
++		error = cmd_wait_pane_add_target(item, args, wpw, target);
++	}
++	free(copy);
++	if (error == 0 && wpw->ntargets == 0) {
++		cmdq_error(item, "no target pane");
++		error = -1;
++	}
++	return (error);
++}
++
++static int
++cmd_wait_pane_global_regex(struct cmdq_item *item, struct args *args,
++    u_char flag, regex_t *re, int *has)
++{
++	char	what[8];
++
++	if (!args_has(args, flag))
++		return (0);
++	xsnprintf(what, sizeof what, "-%c", flag);
++	if (cmd_wait_pane_regcomp(item, re, what, args_get(args, flag)) != 0)
++		return (-1);
++	*has = 1;
++	return (0);
++}
++
 +static enum cmd_retval
 +cmd_wait_pane_exec(struct cmd *self, struct cmdq_item *item)
 +{
 +	struct args		*args = cmd_get_args(self);
-+	struct window_pane	*wp = cmdq_get_target(item)->wp;
 +	struct wait_pane	*wpw;
++	struct wait_target	*wt;
 +	struct timeval		 tv = { 0, 0 };
 +	char			*cause;
 +	int			 failed = 0;
@@ -693,16 +1021,15 @@ index 0000000..f40f655
 +		cmdq_error(item, "not able to wait");
 +		return (CMD_RETURN_ERROR);
 +	}
-+	if (!args_has(args, 'm') && !args_has(args, 's') &&
-+	    !args_has(args, 'x')) {
-+		cmdq_error(item, "need at least one of -m, -s or -x "
++	if (!args_has(args, 'm') && !args_has(args, 'M') &&
++	    !args_has(args, 's') && !args_has(args, 'x')) {
++		cmdq_error(item, "need at least one of -m, -M, -s or -x "
 +		    "(see: tmux wait-pane -h)");
 +		return (CMD_RETURN_ERROR);
 +	}
 +
 +	wpw = xcalloc(1, sizeof *wpw);
 +	wpw->item = item;
-+	wpw->wp = wp;
 +	wpw->after_change = args_has(args, 'c');
 +	wpw->want_exit = args_has(args, 'x');
 +	wpw->stable = cmd_wait_pane_ms(args, 's', item, &failed);
@@ -715,51 +1042,39 @@ index 0000000..f40f655
 +			failed = 1;
 +		}
 +	}
-+	if (!failed && args_has(args, 'm')) {
-+		if (cmd_wait_pane_regcomp(item, &wpw->re_match, "-m",
-+		    args_get(args, 'm')) != 0)
-+			failed = 1;
-+		else
-+			wpw->has_match = 1;
-+	}
-+	if (!failed && args_has(args, 'b')) {
-+		if (cmd_wait_pane_regcomp(item, &wpw->re_busy, "-b",
-+		    args_get(args, 'b')) != 0)
-+			failed = 1;
-+		else
-+			wpw->has_busy = 1;
-+	}
-+	if (!failed && args_has(args, 'i')) {
-+		if (cmd_wait_pane_regcomp(item, &wpw->re_ignore, "-i",
-+		    args_get(args, 'i')) != 0)
-+			failed = 1;
-+		else
-+			wpw->has_ignore = 1;
-+	}
++	if (!failed && (cmd_wait_pane_global_regex(item, args, 'm',
++	    &wpw->re_match, &wpw->has_match) != 0 ||
++	    cmd_wait_pane_global_regex(item, args, 'M', &wpw->re_gone,
++	    &wpw->has_gone) != 0 ||
++	    cmd_wait_pane_global_regex(item, args, 'i', &wpw->re_ignore,
++	    &wpw->has_ignore) != 0))
++		failed = 1;
++	if (!failed && cmd_wait_pane_targets(item, args, wpw) != 0)
++		failed = 1;
 +	if (failed) {
-+		if (wpw->has_match)
-+			regfree(&wpw->re_match);
-+		if (wpw->has_busy)
-+			regfree(&wpw->re_busy);
-+		free(wpw);
++		cmd_wait_pane_free(wpw);
 +		return (CMD_RETURN_ERROR);
 +	}
++
 +	if (args_has(args, 'F'))
 +		wpw->format = xstrdup(args_get(args, 'F'));
++	else if (wpw->ntargets > 1)
++		wpw->format = xstrdup("#{wait_reason} #{wait_pane}");
 +	else
 +		wpw->format = xstrdup("#{wait_reason}");
-+
-+	window_pane_add_ref(wp, __func__);
-+	if (wpw->want_exit)
-+		wp->exit_waiters++;
-+	TAILQ_INSERT_TAIL(&wait_panes, wpw, entry);
 +
 +	/*
 +	 * Take the baseline now, before the event loop can read any output
 +	 * caused by commands earlier in the same sequence (such as send-keys).
 +	 */
-+	wpw->start = wpw->last_change = get_timer();
-+	wpw->baseline = wpw->hash = cmd_wait_pane_read(wpw);
++	wpw->start = get_timer();
++	for (i = 0; i < wpw->ntargets; i++) {
++		wt = &wpw->targets[i];
++		wt->last_change = wpw->start;
++		wt->baseline = wt->hash = cmd_wait_pane_read(wpw, wt);
++		wt->prompt_at_start = (wt->prompt != NULL);
++	}
++	TAILQ_INSERT_TAIL(&wait_panes, wpw, entry);
 +
 +	evtimer_set(&wpw->timer, cmd_wait_pane_timer, wpw);
 +	evtimer_add(&wpw->timer, &tv);
@@ -785,7 +1100,7 @@ index 0000000..f40f655
 +	struct wait_pane	*wpw, *wpw1;
 +
 +	TAILQ_FOREACH_SAFE(wpw, &wait_panes, entry, wpw1)
-+		cmd_wait_pane_finish(wpw, WAIT_PANE_EXITED);
++		cmd_wait_pane_finish(wpw, WAIT_PANE_EXITED, NULL, NULL);
 +}
 diff --git a/cmd.c b/cmd.c
 index 64fc0bb..82417ef 100644
