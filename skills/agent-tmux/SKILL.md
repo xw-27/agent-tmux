@@ -60,6 +60,13 @@ tmux set -p -t job @wait-prompt 'regex for questions'
 
 While a line matches `@wait-busy`, the pane is never `stable`. When a line matches `@wait-prompt`, any wait ends with status 4. Override for a single wait with `-b` / `-p`, or turn a marker off with `-p ''`. Pass noise to `-i`.
 
+## Delegating to other CLI agents
+
+When driving another agent's TUI inside tmux:
+
+- **Break work into small, bounded tasks.** Avoid handing off a single long, open-ended task. Split it into focused units with a clear goal, input, and completion criteria so each turn finishes predictably, is easy to verify, and is less likely to stall or drift.
+- **Set explicit boundaries and parallelize.** For independent subtasks, give each pane a non-overlapping scope (for example, separate files, modules, or git worktrees) so workers do not conflict. Run them side by side in separate panes and monitor them together with `wait-pane -t job-a,job-b,...`, reacting to whichever finishes or asks a question first.
+
 ## Recipes
 
 Start a program and wait until it is ready for input:
