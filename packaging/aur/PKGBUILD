@@ -16,7 +16,7 @@
 
 pkgname=tmux-overview
 pkgver=3.8a.overview
-pkgrel=4
+pkgrel=5
 pkgdesc='tmux 3.8a with the native overview dashboard overlay and wait-pane command'
 url='https://github.com/xw-27/agent-tmux'
 arch=('x86_64' 'aarch64')
@@ -28,7 +28,7 @@ makedepends=('git' 'systemd')
 source=("git+https://github.com/tmux/tmux.git#tag=3.8a"
         "tmux-3.8a-overview.patch")
 sha256sums=('SKIP'
-            'ba1af919b2e7da221c27370f55633c6c759e751d9b3e18f938a18ac0cbd353c6')
+            '943cf2b4cec4317b584f8ea6d0b6b6a8571d22c2637a2f008694a1aa2487d4d1')
 
 prepare() {
   cd tmux

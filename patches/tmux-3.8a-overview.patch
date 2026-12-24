@@ -238,10 +238,10 @@ index 0000000..b1502fb
 +}
 diff --git a/cmd-wait-pane.c b/cmd-wait-pane.c
 new file mode 100644
-index 0000000..2ab359f
+index 0000000..9744fd9
 --- /dev/null
 +++ b/cmd-wait-pane.c
-@@ -0,0 +1,860 @@
+@@ -0,0 +1,864 @@
 +/* cmd-wait-pane.c - block until panes match, settle, prompt or exit. */
 +
 +#include <sys/types.h>
@@ -313,7 +313,10 @@ index 0000000..2ab359f
 +"  -i regex      ignore matching lines when deciding whether the text changed",
 +"                (clocks, elapsed-time counters)",
 +"  -c            check -m, -M and -s only after the text first changes, so",
-+"                what is already on screen does not count",
++"                what is already on screen does not count. On a pane that",
++"                is already idle this waits until -T, so use it only right",
++"                after send-keys and with a short -T; to wait for work to",
++"                finish, rely on the busy marker instead",
 +"",
 +"Targets:",
 +"  -t pane,...   one or more panes separated by commas (default: the",
@@ -347,18 +350,19 @@ index 0000000..2ab359f
 +"Commands joined with \\; run back to back inside the server, so output",
 +"produced right after send-keys cannot be missed:",
 +"  tmux send-keys -t job 'make test' Enter \\; \\",
-+"      wait-pane -t job -c -s 1500 -l 30 -T 600000",
++"      wait-pane -t job -s 1500 -l 30 -T 600000",
 +"",
 +"Examples:",
 +"  # press one key and wait for the screen to redraw before the next one",
-+"  tmux send-keys -t job Down \\; wait-pane -t job -c -s 150 -T 2000 \\; \\",
++"  tmux send-keys -t job Down \\; wait-pane -t job -s 150 -T 2000 \\; \\",
 +"      send-keys -t job Enter",
 +"",
 +"  # wait until a dialog has closed",
 +"  tmux wait-pane -t job -M 'Continue\\?' -T 5000",
 +"",
-+"  # wait for whichever of two panes needs attention first",
-+"  tmux wait-pane -t left,right -c -s 3000 -l 20",
++"  # wait for whichever of several panes needs attention first; a pane",
++"  # that is already idle returns at once",
++"  tmux wait-pane -t w0,w1,w2 -s 3000 -l 20 -T 900000",
 +"",
 +"  # run a command in its own window and get its exit status",
 +"  tmux new-window -d -n build 'make -j8' \\; \\",
