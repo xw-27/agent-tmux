@@ -45,12 +45,12 @@ tmux set -p -t job @wait-busy   'regex for the busy line'
 tmux set -p -t job @wait-prompt 'regex for questions'
 
 # 同时等待多个 pane，谁先需要处理就返回谁
-tmux wait-pane -t job-a,job-b -c -s 3000 -l 30 -T 900000   # 输出如 "stable %12"
+tmux wait-pane -t job-a,job-b -s 3000 -l 30 -T 900000   # 输出如 "stable %12"
 ```
 
 - `@wait-busy`（或 `-b`）匹配的行还在屏幕上时，不判定为稳定；`-i` 忽略时钟这类一直在跳的行；
 - `@wait-prompt`（或 `-p`）匹配的行出现时，任何等待都会立即以 `prompt` 结束，确认对话框不会被当成"已完成"而漏掉；
-- `-c` 只在屏幕首次变化后才开始判断，避免已经显示在屏幕上的内容被立刻匹配；
+- `-c` 只在屏幕首次变化后才开始判断，避免已经显示在屏幕上的内容被立刻匹配；只应紧跟在同一次调用的 `send-keys` 之后使用，在已经空闲的 pane 上加 `-c` 会一直等到下次重绘或超时；
 - 退出码：`0` 条件满足，`1` 参数错误或找不到 pane，`2` 超时，`3` 未指定 `-x` 时进程退出或 pane 被关闭，`4` 程序在提问；
 - `-x` 能拿到进程的真实退出码（`#{wait_exit_status}`），即使 pane 在进程退出后自动关闭也一样。
 

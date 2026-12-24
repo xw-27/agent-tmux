@@ -26,8 +26,14 @@ If `wait-pane` is unknown, this tmux build is not installed. Fall back to `captu
    tmux send-keys -t job 'make test' Enter \; wait-pane -t job -c -s 1500 -l 40 -T 600000
    ```
 
-4. **Always pass `-T`.** Pick a timeout that fits the task. A timeout is a result to inspect, not an error.
-5. **Act on the exit status**, which matches the printed reason:
+4. **Use `-c` only right after sending input, in the same invocation.** `-c` ignores everything until the screen changes. On a pane that is already idle, for example a worker that finished before you started waiting, the screen never changes, so the wait hangs until something happens to redraw or `-T` expires. To check whether a running or possibly finished program is done, wait without `-c` and rely on the busy marker:
+
+   ```bash
+   tmux wait-pane -t job -s 5000 -T 900000 -l 30   # returns within 5s if job is already idle
+   ```
+
+5. **Always pass `-T`.** Pick a timeout that fits the task. A timeout is a result to inspect, not an error.
+6. **Act on the exit status**, which matches the printed reason:
 
    | status | reason | what to do |
    |---|---|---|
@@ -65,7 +71,17 @@ While a line matches `@wait-busy`, the pane is never `stable`. When a line match
 When driving another agent's TUI inside tmux:
 
 - **Break work into small, bounded tasks.** Avoid handing off a single long, open-ended task. Split it into focused units with a clear goal, input, and completion criteria so each turn finishes predictably, is easy to verify, and is less likely to stall or drift.
-- **Set explicit boundaries and parallelize.** For independent subtasks, give each pane a non-overlapping scope (for example, separate files, modules, or git worktrees) so workers do not conflict. Run them side by side in separate panes and monitor them together with `wait-pane -t job-a,job-b,...`, reacting to whichever finishes or asks a question first.
+- **Set explicit boundaries and parallelize.** For independent subtasks, give each pane a non-overlapping scope (for example, separate files, modules, or git worktrees) so workers do not conflict. Run them side by side in separate panes.
+- **Set the busy marker on every worker** before waiting on it. Without one, a pause between tool calls looks like "done".
+- **Wait on all workers in one call, never one at a time.** Waiting on a single pane hides every other worker that finishes or asks a question meanwhile. Wait on the whole set without `-c`, handle the pane that returned, drop it from the list once its work is accepted, and wait again on the rest:
+
+  ```bash
+  tmux wait-pane -t w0,w1,w2,w3 -s 5000 -T 900000 -l 40
+  # "stable %5": review that worker's result, then
+  tmux wait-pane -t w0,w2,w3 -s 5000 -T 900000 -l 40
+  ```
+
+  An idle worker that is already done returns immediately, so finished results never sit unnoticed.
 
 ## Recipes
 
@@ -114,7 +130,7 @@ tmux send-keys -t job 'y' \; wait-pane -t job -c -s 1000 -T 900000 -l 30
 Watch several programs and react to whichever needs attention first:
 
 ```bash
-tmux wait-pane -t job-a,job-b,job-c -c -s 3000 -T 900000 -l 30
+tmux wait-pane -t job-a,job-b,job-c -s 3000 -T 900000 -l 30
 # prints e.g. "stable %12"; the pane id says which one, and -l shows its output
 ```
 
