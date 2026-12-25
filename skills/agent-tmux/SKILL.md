@@ -1,6 +1,6 @@
 ---
 name: agent-tmux
-description: Drive interactive command-line programs (shells, REPLs, TUIs, other CLI agents) in tmux and wait for them with `tmux wait-pane` instead of guessing sleep times. Use when starting a program in tmux, sending it input, waiting for output, answering its questions, or running several programs in parallel.
+description: Use whenever running, controlling, or waiting on any interactive CLI program, TUI, or other CLI agent in tmux (`tmux new-session`, `send-keys`, `capture-pane`, `wait-pane`). Covers starting sessions, sending input, waiting for one or multiple panes to finish, and handling prompts. Read this before writing any tmux automation or waiting logic.
 ---
 
 # agent-tmux
